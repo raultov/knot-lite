@@ -148,6 +148,7 @@ if lsp_or_skip T20 "stale target" ts; then
   rc="$(cli T41 -- explore src/util/format.ts -o json)"; assert_rc T41 "explore of the edited file exits 0" 0 "$rc"
   assert_jq T41 "outline from the server; initials listed, not indexed" "$(J T41)" \
     '.outline.provenance == "lsp-live" and .outline.reason == "changed_since_index" and ([.groups[].entities[] | select(.name == "initials") | .indexed] == [false])'
+  assert_subset T41 "declarations that did not move keep their indexed line (#40)" "$(entity_lines "$(J T41)")" "$(entity_lines "$(J T40)")"
   printf 'export function extraUnit(): number {\n  return 1;\n}\n' > "$T/src/util/extra.ts"
   rc="$(cli T42 -- explore src/util/extra.ts -o json)"; assert_rc T42 "explore of a file not in the index exits 0" 0 "$rc"
   assert_jq T42 "outline from the server, reason not_indexed" "$(J T42)" \

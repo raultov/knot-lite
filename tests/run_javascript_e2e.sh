@@ -138,6 +138,7 @@ if lsp_or_skip J20 "stale target" ts; then
   rc="$(cli J41 -- explore src/pricing.js -o json)"; assert_rc J41 "explore of the edited file exits 0" 0 "$rc"
   assert_jq J41 "outline from the server; unitPrice listed, not indexed" "$(J J41)" \
     '.outline.provenance == "lsp-live" and .outline.reason == "changed_since_index" and ([.groups[].entities[] | select(.name == "unitPrice") | .indexed] == [false])'
+  assert_subset J41 "declarations that did not move keep their indexed line (#40)" "$(entity_lines "$(J J41)")" "$(entity_lines "$(J J40)")"
   printf 'export function extraUnit() {\n  return 1;\n}\n' > "$J_REPO/src/extra.js"
   rc="$(cli J42 -- explore src/extra.js -o json)"; assert_rc J42 "explore of a file not in the index exits 0" 0 "$rc"
   assert_jq J42 "outline from the server, reason not_indexed" "$(J J42)" \

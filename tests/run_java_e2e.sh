@@ -148,6 +148,7 @@ if lsp_or_skip V20 "stale target" java; then
   rc="$(cli V41 -- explore "$P/model/Order.java" -o json)"; assert_rc V41 "explore of the edited file exits 0" 0 "$rc"
   assert_jq V41 "outline from the server; size listed, not indexed" "$(J V41)" \
     '.outline.provenance == "lsp-live" and .outline.reason == "changed_since_index" and ([.groups[].entities[] | select(.name == "size") | .indexed] == [false])'
+  assert_subset V41 "declarations that did not move keep their indexed line (#40)" "$(entity_lines "$(J V41)")" "$(entity_lines "$(J V40)")"
   printf 'package com.example.shop.model;\n\npublic class Extra {\n    public int one() {\n        return 1;\n    }\n}\n' > "$V/$P/model/Extra.java"
   rc="$(cli V42 -- explore "$P/model/Extra.java" -o json)"; assert_rc V42 "explore of a file not in the index exits 0" 0 "$rc"
   assert_jq V42 "outline from the server, reason not_indexed" "$(J V42)" \

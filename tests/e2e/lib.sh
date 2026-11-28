@@ -142,6 +142,9 @@ caller_set() { jq -c --argjson i "${2:-0}" '[.targets[$i].callers[]?[]? | "\(.fi
 function_set() { jq -c --argjson i "${2:-0}" '[.targets[$i].callers[]?[]? | select(.name != "<file>" and .name != "<module>") | "\(.file)#\(.name)"] | unique' "$1"; }
 file_rows() { jq -c --argjson i "${2:-0}" '[.targets[$i].callers[]?[]? | select(.name == "<file>" or .name == "<module>") | .file] | unique' "$1"; }
 
+# entity_lines <explore file> → JSON array of sorted unique "name@l0" of the entities that match an indexed record.
+entity_lines() { jq -c '[.groups[].entities[] | select(.indexed != false) | "\(.name)@\(.l0)"] | unique' "$1"; }
+
 # assert_set_eq <id> <title> <expected JSON array> <actual JSON array>
 assert_set_eq() {
   if jq -e -n --argjson e "$3" --argjson a "$4" '($e | sort) == ($a | sort)' >/dev/null; then pass "$1" "$2"

@@ -149,6 +149,7 @@ if lsp_or_skip R20 "stale target" rust; then
   rc="$(cli R41 -- explore src/geometry.rs -o json)"; assert_rc R41 "explore of the edited file exits 0" 0 "$rc"
   assert_jq R41 "outline from the server; triple_circle listed, not indexed" "$(J R41)" \
     '.outline.provenance == "lsp-live" and .outline.reason == "changed_since_index" and ([.groups[].entities[] | select(.name == "triple_circle") | .indexed] == [false])'
+  assert_subset R41 "declarations that did not move keep their indexed line (#40)" "$(entity_lines "$(J R41)")" "$(entity_lines "$(J R40)")"
   printf 'pub fn extra_unit() -> f64 {\n    1.0\n}\n' > "$R/src/extra.rs"
   rc="$(cli R42 -- explore src/extra.rs -o json)"; assert_rc R42 "explore of a file not in the index exits 0" 0 "$rc"
   assert_jq R42 "outline from the server, reason not_indexed" "$(J R42)" \
