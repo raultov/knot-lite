@@ -95,6 +95,9 @@ pub struct LspLangDetails {
     pub ms: u64,
     /// Candidates the `references` probe answered.
     pub probed: usize,
+    /// Why the language has no answers, and whether the run removed earlier
+    /// ones (empty when there is nothing to say).
+    pub diagnostic: String,
 }
 
 impl From<&LspManifest> for LspDetails {
@@ -115,6 +118,7 @@ impl From<&LspManifest> for LspDetails {
                             edges: lang.edges,
                             ms: lang.ms,
                             probed: lang.probed,
+                            diagnostic: lang.diagnostic.clone(),
                         },
                     )
                 })

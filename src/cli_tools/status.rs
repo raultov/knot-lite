@@ -421,6 +421,19 @@ fn lsp_lines(report: &serde_json::Value) -> Vec<String> {
     if let Some(mode) = str_at(report, &["search_mode"]) {
         lines.push(format!("search: {mode} (KNOT_LITE_SEARCH)"));
     }
+    if let Some(languages) = report
+        .pointer("/index/details/lsp/languages")
+        .and_then(|v| v.as_object())
+    {
+        for (language, lang) in languages {
+            if let Some(diagnostic) = str_at(lang, &["diagnostic"]).filter(|d| !d.is_empty()) {
+                lines.push(format!(
+                    "pre-computed {language}: {} — {diagnostic}",
+                    str_at(lang, &["status"]).unwrap_or("-")
+                ));
+            }
+        }
+    }
     if let Some(probe) = report.get("lsp_probe").and_then(|v| v.as_object()) {
         for (language, result) in probe {
             lines.push(probe_line(language, result));

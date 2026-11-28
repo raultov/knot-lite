@@ -204,13 +204,36 @@ pub fn removed_data_notes(manifest: &LspManifest) -> Vec<String> {
         .collect()
 }
 
-/// Whether the previous run left pre-computed answers for a language (a
-/// `none`, `skipped` or `failed` language has nothing worth a note).
-fn had_answers(input: &PrecomputeInput<'_>, lang_dir_name: &str) -> bool {
-    input
+/// Whether a language's entry holds pre-computed answers (a `none`,
+/// `skipped` or `failed` language has none).
+fn has_answers(lang: &LspLangManifest) -> bool {
+    matches!(lang.status.as_str(), "computed" | "reused")
+}
+
+/// The one place a removal is reported (#36, #39, #41): when the previous
+/// run left answers for `lang` and this run's `entry` holds none (or there is
+/// no entry: no file of the language is left), the entry says that the
+/// earlier data was removed and `why`.
+fn with_removal_note(
+    input: &PrecomputeInput<'_>,
+    lang: LspLang,
+    entry: Option<LspLangManifest>,
+    why: &str,
+    fp: String,
+) -> Option<LspLangManifest> {
+    let had_answers = input
         .previous
-        .and_then(|prev| prev.languages.get(lang_dir_name))
-        .is_some_and(|lang| matches!(lang.status.as_str(), "computed" | "reused"))
+        .and_then(|prev| prev.languages.get(lang.dir_name()))
+        .is_some_and(has_answers);
+    if !had_answers || entry.as_ref().is_some_and(has_answers) {
+        return entry;
+    }
+    let mut entry = entry.unwrap_or_else(|| idle_manifest(lang, "none", fp, ""));
+    if !entry.diagnostic.is_empty() {
+        entry.diagnostic.push_str("; ");
+    }
+    entry.diagnostic.push_str(&format!("{REMOVED_NOTE}: {why}"));
+    Some(entry)
 }
 
 /// The earlier manifest of a language when its data still fits this run
@@ -271,59 +294,56 @@ pub fn run(
     );
 
     for lang in [LspLang::Rust, LspLang::Ts, LspLang::Java] {
-        let lang_dir_name = lang.dir_name().to_owned();
+        let lang_dir_name = lang.dir_name();
         let fp = fingerprint_for_lang(input.inventory, lang);
 
-        if !selected_languages.contains(&lang) {
-            let removed = clean_lang_data(layout, lang)? && had_answers(input, &lang_dir_name);
+        let (entry, why) = if !selected_languages.contains(&lang) {
+            clean_lang_data(layout, lang)?;
             if present_languages.contains(&lang) {
-                let diagnostic = if removed {
+                (
+                    Some(idle_manifest(lang, "none", fp.clone(), "")),
                     format!(
-                        "{REMOVED_NOTE}: policy {} does not select {lang_dir_name}",
+                        "policy {} does not select {lang_dir_name}",
                         opts.policy.as_str()
-                    )
-                } else {
-                    String::new()
-                };
-                lang_manifests.insert(lang_dir_name, idle_manifest(lang, "none", fp, &diagnostic));
+                    ),
+                )
+            } else {
+                (None, format!("no {lang_dir_name} file is left"))
             }
-            continue;
+        } else {
+            match reusable(input, opts, lang_dir_name, &fp) {
+                Ok(reused) => (Some(reused), String::new()),
+                Err(stale) => {
+                    let entry = match pool {
+                        None => {
+                            clean_lang_data(layout, lang)?;
+                            idle_manifest(
+                                lang,
+                                "skipped",
+                                fp.clone(),
+                                "LSP is disabled (KNOT_LITE_LSP=off)",
+                            )
+                        }
+                        Some(pool) => precompute_lang(
+                            &PrecomputeLangCtx {
+                                input,
+                                opts,
+                                pool,
+                                layout,
+                                lang,
+                                fp: &fp,
+                                container_table: &container_table,
+                            },
+                            progress,
+                        )?,
+                    };
+                    (Some(entry), stale.to_owned())
+                }
+            }
+        };
+        if let Some(entry) = with_removal_note(input, lang, entry, &why, fp) {
+            lang_manifests.insert(lang_dir_name.to_owned(), entry);
         }
-
-        let stale = match reusable(input, opts, &lang_dir_name, &fp) {
-            Ok(reused) => {
-                lang_manifests.insert(lang_dir_name, reused);
-                continue;
-            }
-            Err(why) => why,
-        };
-
-        // Check if pool is available
-        let Some(pool) = pool else {
-            let mut diagnostic = "LSP is disabled (KNOT_LITE_LSP=off)".to_owned();
-            if clean_lang_data(layout, lang)? && had_answers(input, &lang_dir_name) {
-                diagnostic.push_str(&format!("; {REMOVED_NOTE}: {stale}"));
-            }
-            lang_manifests.insert(
-                lang_dir_name,
-                idle_manifest(lang, "skipped", fp, &diagnostic),
-            );
-            continue;
-        };
-
-        let manifest_lang = precompute_lang(
-            &PrecomputeLangCtx {
-                input,
-                opts,
-                pool,
-                layout,
-                lang,
-                fp: &fp,
-                container_table: &container_table,
-            },
-            progress,
-        )?;
-        lang_manifests.insert(lang_dir_name, manifest_lang);
     }
 
     Ok(LspManifest {
@@ -356,26 +376,24 @@ fn idle_manifest(lang: LspLang, status: &str, fp: String, diagnostic: &str) -> L
     }
 }
 
-/// Remove the pre-computed data of `lang`; whether there was any.
-fn clean_lang_data(layout: &IndexLayout, lang: LspLang) -> anyhow::Result<bool> {
-    let mut removed = false;
+/// Remove the pre-computed data of `lang` (the report comes from
+/// [`with_removal_note`]).
+fn clean_lang_data(layout: &IndexLayout, lang: LspLang) -> anyhow::Result<()> {
     let lang_edges_dir = layout.lsp_edges_lang_dir(lang);
     if lang_edges_dir.exists() {
         std::fs::remove_dir_all(&lang_edges_dir)
             .with_context(|| format!("removing {}", lang_edges_dir.display()))?;
-        removed = true;
     }
     let targets_file = layout.lsp_targets_for(lang);
     if targets_file.exists() {
         std::fs::remove_file(&targets_file)
             .with_context(|| format!("removing {}", targets_file.display()))?;
-        removed = true;
     }
     // The parents go with the last language (`remove_dir` refuses a non-empty one).
     for parent in [layout.lsp_edges(), layout.lsp_targets()] {
         let _ = std::fs::remove_dir(parent);
     }
-    Ok(removed)
+    Ok(())
 }
 
 struct PrecomputeLangCtx<'a> {

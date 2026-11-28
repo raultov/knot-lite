@@ -69,24 +69,23 @@ pub fn run_index_with(
     };
     let pool = pool.filter(|_| cfg.lsp.enabled);
     let mut report = build_index(cfg, embedder, &opts, pool, progress)?;
-    if params.lsp.policy != PrecomputePolicy::None {
-        let warnings = precompute_warnings(cfg, params.lsp.policy, report.lsp.as_ref());
-        report.warnings.extend(warnings);
-    }
+    let warnings = precompute_warnings(cfg, params.lsp.policy, report.lsp.as_ref());
+    report.warnings.extend(warnings);
     serde_json::to_value(&report).context("failed to serialize the index report")
 }
 
 /// What the pre-computation stage did that the caller may not expect, read
 /// from the stage's own result (never a prediction): that nothing was
-/// computed with servers off, which languages kept their data, and every
-/// language whose earlier pre-computed data the run removed, with the reason.
+/// computed with servers off, which languages kept their data, and, for
+/// every policy, each language whose earlier pre-computed data the run
+/// removed, with the reason.
 fn precompute_warnings(
     cfg: &Config,
     policy: PrecomputePolicy,
     manifest: Option<&LspManifest>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    if !cfg.lsp.enabled {
+    if !cfg.lsp.enabled && policy != PrecomputePolicy::None {
         let kept: Vec<&str> = manifest
             .into_iter()
             .flat_map(|manifest| &manifest.languages)
@@ -422,46 +421,162 @@ mod tests {
         assert!(!layout.lsp_edges().exists());
     }
 
-    /// The report says what happened to earlier pre-computed data, read from
-    /// the run itself (#36): the default policy does not select Rust, so the
-    /// data of an earlier `--lsp-precompute all` goes, with servers on or off.
-    #[test]
-    fn a_policy_that_drops_a_language_says_its_data_was_removed() {
+    /// The language servers of one run.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Servers {
+        On,
+        Off,
+        /// On, but the server program is missing: nothing gets answered.
+        Missing,
+    }
+
+    /// What happens to the repository before the run.
+    #[derive(Debug, Clone, Copy)]
+    enum Change {
+        Unchanged,
+        EditRust,
+        DeleteRust,
+    }
+
+    /// One way a run removes the Rust data of an earlier `--lsp-precompute all`.
+    #[derive(Debug)]
+    struct Removal {
+        policy: PrecomputePolicy,
+        min_fanin: usize,
+        servers: Servers,
+        change: Change,
+        why: &'static str,
+    }
+
+    fn index_with(cfg: &Config, params: &IndexParams, servers: Servers) -> Value {
+        match servers {
+            Servers::On => index_with_fake_pool(&cfg.repo_path, cfg, params).0,
+            Servers::Off => index_with_servers_off(cfg, params),
+            Servers::Missing => {
+                let pool = FakeServers::missing().pool();
+                let mut fake = FakeEmbedder::new(16);
+                run_index_with(cfg, params, &mut fake, Some(&pool), &mut |_| {}).expect("run")
+            }
+        }
+    }
+
+    fn assert_the_removal_is_reported(case: &Removal) {
+        use crate::capability::languages::LspLang;
+        use crate::capability::lsp_registry::LspStatus;
+
         let (tmp, cfg, params) = precompute_setup();
-        let layout = IndexLayout::for_repo(tmp.path());
-        let auto = IndexParams {
+        let rust_targets = IndexLayout::for_repo(tmp.path()).lsp_targets_for(LspLang::Rust);
+        index_with_fake_pool(tmp.path(), &cfg, &params);
+        assert!(rust_targets.exists(), "{case:?}");
+        let lib = tmp.path().join("src/lib.rs");
+        match case.change {
+            Change::Unchanged => {}
+            Change::EditRust => {
+                let text = std::fs::read_to_string(&lib).expect("read");
+                std::fs::write(&lib, format!("{text}\npub fn added() {{}}\n")).expect("edit");
+            }
+            Change::DeleteRust => {
+                std::fs::remove_file(&lib).expect("rm lib.rs");
+                std::fs::remove_file(tmp.path().join("src/util.rs")).expect("rm util.rs");
+            }
+        }
+        let run = IndexParams {
             lsp: PrecomputeOptions {
-                policy: PrecomputePolicy::Auto,
+                policy: case.policy,
+                min_fanin: case.min_fanin,
                 ..params.lsp.clone()
             },
-            ..params.clone()
+            ..params
         };
-        for servers_on in [false, true] {
-            index_with_fake_pool(tmp.path(), &cfg, &params);
-            assert!(layout.lsp_targets().exists());
-            let value = if servers_on {
-                index_with_fake_pool(tmp.path(), &cfg, &auto).0
-            } else {
-                index_with_servers_off(&cfg, &auto)
-            };
-            assert_eq!(value["lsp"]["languages"]["rust"]["status"], "none");
-            assert!(!layout.lsp_targets().exists());
-            let warnings = value["warnings"].to_string();
-            assert!(
-                warnings.contains(
-                    "rust: earlier pre-computed data removed: policy auto does not select rust"
-                ),
-                "{warnings}"
-            );
-            assert!(!warnings.contains("keep"), "{warnings}");
-            assert_eq!(warnings.contains("KNOT_LITE_LSP=off"), !servers_on);
+        let value = index_with(&cfg, &run, case.servers);
+        let rust = &value["lsp"]["languages"]["rust"];
+        assert!(
+            !matches!(rust["status"].as_str(), Some("computed" | "reused")) && rust["edges"] == 0,
+            "{case:?}: {rust}"
+        );
+        // A run that asked a missing server lists the targets that failed.
+        assert_eq!(
+            rust_targets.exists(),
+            case.servers == Servers::Missing,
+            "{case:?}"
+        );
 
-            // Nothing left to remove: the next run has nothing to say about it.
-            let again = index_with_fake_pool(tmp.path(), &cfg, &auto).0;
-            assert!(
-                !again["warnings"].to_string().contains("removed"),
-                "{again}"
-            );
+        let note = format!("{}: {}", crate::lsp::precompute::REMOVED_NOTE, case.why);
+        let warnings: Vec<&str> = value["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("rust: ") && w.contains(&note)),
+            "{case:?}: {warnings:?}"
+        );
+        assert!(!warnings.iter().any(|w| w.contains("kept")), "{warnings:?}");
+        let servers_off_line = warnings.iter().any(|w| w.contains("KNOT_LITE_LSP=off"));
+        assert_eq!(
+            servers_off_line,
+            case.servers == Servers::Off && case.policy != PrecomputePolicy::None,
+            "{case:?}: {warnings:?}"
+        );
+        let run_diagnostic = value["lsp"]["languages"]["rust"]["diagnostic"].to_string();
+        assert!(run_diagnostic.contains(&note), "{case:?}: {run_diagnostic}");
+
+        let found = |_| LspStatus::Found {
+            server: "rust-analyzer".to_owned(),
+            path: "/bin/rust-analyzer".to_owned(),
+        };
+        let status = crate::cli_tools::status::run_status_with(&cfg, &found).expect("status");
+        let status_diagnostic =
+            status["index"]["details"]["lsp"]["languages"]["rust"]["diagnostic"].to_string();
+        assert!(status_diagnostic.contains(&note), "{case:?}: {status}");
+        let table = crate::cli_tools::status::format_status_output(&status, OutputFormat::Table);
+        assert!(table.contains(&note), "{case:?}: {table}");
+
+        // Nothing left to remove: the next run has nothing to say about it.
+        let again = index_with(&cfg, &run, case.servers);
+        assert!(
+            !again["warnings"]
+                .to_string()
+                .contains(crate::lsp::precompute::REMOVED_NOTE),
+            "{case:?}: {again}"
+        );
+    }
+
+    /// The report says what happened to earlier pre-computed data, read from
+    /// the run itself, whatever removed it and whatever the policy and the
+    /// servers (#36, #39, #41): the warnings, the language's diagnostic of
+    /// the run and the one `status` shows.
+    #[test]
+    fn a_policy_that_drops_a_language_says_its_data_was_removed() {
+        use Change::{DeleteRust, EditRust, Unchanged};
+        use PrecomputePolicy::{All, Auto};
+        use Servers::{Missing, Off, On};
+
+        let none = PrecomputePolicy::None;
+        let cases = [
+            (Auto, 2, On, Unchanged, "policy auto does not select rust"),
+            (Auto, 2, Off, Unchanged, "policy auto does not select rust"),
+            (none, 2, On, Unchanged, "policy none does not select rust"),
+            (none, 2, Off, Unchanged, "policy none does not select rust"),
+            (All, 3, Off, Unchanged, "the pre-computation flags changed"),
+            (All, 2, Off, EditRust, "its files changed"),
+            (All, 2, Missing, EditRust, "its files changed"),
+            (All, 2, On, DeleteRust, "no rust file is left"),
+            (All, 2, Off, DeleteRust, "no rust file is left"),
+            (Auto, 2, On, DeleteRust, "no rust file is left"),
+            (none, 2, Off, DeleteRust, "no rust file is left"),
+        ];
+        for (policy, min_fanin, servers, change, why) in cases {
+            assert_the_removal_is_reported(&Removal {
+                policy,
+                min_fanin,
+                servers,
+                change,
+                why,
+            });
         }
     }
 
