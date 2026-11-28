@@ -41,7 +41,7 @@ knot-lite files -p 'src/**/*.rs'              # ... or the files matching a glob
 | `status` | Capability matrix (tiers 3/2/1/0 per language) + index details, counts, model, freshness; language-server state (running, version, memory, sync mode, pre-computed or not) | — |
 | `search_hybrid_context` | Cosine top-k over entities and tier-1 line-window chunks (default), or opt-in hybrid ranking with `KNOT_LITE_SEARCH=hybrid`: recall pool + BM25 keyword channel, knot's kind-aware re-rank, reciprocal-rank fusion | `vector` / `hybrid` |
 | `find_callers` | knot's target tiers (exact FQN → FQN suffix → exact name → signature prefix → name prefix / fuzzy substring), container-level callers grouped by relationship; targets in changed files re-anchored live (`lsp.reanchored = true`) and attributed through fresh overlay containers (`indexed: false` for new containers); per-target source | `lsp-live` / `lsp-indexed` / `heuristic` |
-| `explore_file` | File entities grouped by family, with distinct-caller counts per entity and markup summaries; counts on changed files attributed through fresh overlay containers; a changed or unindexed file of a language-server language is described by the server's outline | `lsp-live` / `lsp-indexed` / `heuristic` per entity |
+| `explore_file` | File entities grouped by family, with distinct-caller counts per entity and markup summaries; counts on changed files attributed through fresh overlay containers; a changed or unindexed file of a language-server language is described by the server's outline, with the lines of a fresh parse (the declaration line, as in the index and `find_callers`; never a doc comment above it) | `lsp-live` / `lsp-indexed` / `heuristic` per entity |
 | `list_files` | Indexed files with entity and chunk counts, prefix or glob filter | — |
 
 ## Indexing (`knot-lite index`)
@@ -72,8 +72,10 @@ selects keeps its pre-computed data (`reused`, and **no server is started**) whe
 does **not** select loses its earlier data: a plain `knot-lite index` (`auto`) after `--lsp-precompute all`
 removes the Rust and TypeScript data, and `--lsp-precompute none` removes it all. With `KNOT_LITE_LSP=off` the same
 rules hold, except that nothing can be computed: a selected language whose files or flags changed is `skipped`
-and its data, which described the old files, is removed. Whenever a run removes earlier pre-computed data, its
-report says so per language with the reason (`warnings`, and the language's `diagnostic` in `status`).
+and its data, which described the old files, is removed. A language with no file left loses its data too.
+Whenever a run removes earlier pre-computed data (for any policy, `none` included, and also when a computation
+that replaces it gets no answer), its report says so per language with the reason (`warnings`, and the
+language's `diagnostic` in the run and in `status`).
 
 ## Capability tiers
 
@@ -333,8 +335,9 @@ stops with an error naming `ORT_DYLIB_PATH` and the minimum version.
 Resolution precedence: CLI flags → process environment → `~/.config/knot-lite/.env`
 (or `$KNOT_LITE_CONFIG_DIR/.env`) → defaults. The process environment is never
 modified and the `.env` file is never written. Every variable of the table follows it,
-and a value that is empty or blank counts as unset at each level (`KNOT_LITE_LSP=` in the
-process environment does not hide the `.env` value). The one exception is
+and a value that is empty or blank counts as unset at each level, flags included (`KNOT_LITE_LSP=` in the
+process environment does not hide the `.env` value, and `--repo-path ''` falls back to
+`KNOT_LITE_REPO_PATH`, as `--repo-name ''` and `--embed-model ''` do to theirs). The one exception is
 `KNOT_LITE_CONFIG_DIR`: it says where the `.env` file is, so it is read from the process
 environment only. A switch with a value that is not a boolean keeps its default, with a warning.
 
@@ -376,8 +379,10 @@ after each of them: a line that is not JSON gets the JSON-RPC parse error (`-327
 longer than 16 MiB (it is not read) the invalid-request error (`-32600`, `id: null`); JSON that is not a
 JSON-RPC 2.0 request the server can read (a scalar, an object without `method`, another `jsonrpc`, a
 `params` that is a string or a number) gets `-32600` with the request's `id` when that is a string or an
-integer and `null` otherwise, or `-32602` when only the shape of `params` is wrong; a batch (an array) is
-not supported by MCP and gets one `-32600` per request in it. Only notifications (a `method` without an
+integer and `null` otherwise, or `-32602` when only the shape of `params` is wrong; a request of an MCP
+method (`tools/call`, `tools/list`, …) whose `params` object does not fit it (no `name`, `arguments` that
+are not an object, no `_meta`) gets `-32602` with the reason, while an unknown method gets `-32601`; a batch
+(an array) is not supported by MCP and gets one `-32600` per request in it. Only notifications (a `method` without an
 `id`), responses and blank lines get no reply. A string argument outside the `minLength` /
 `maxLength` its tool's `inputSchema` declares (an empty `entity_name`, a `query` over 500 characters, …)
 is a tool error (`isError: true`) naming the argument. Example for opencode 2 (`opencode.jsonc`):

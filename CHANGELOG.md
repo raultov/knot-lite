@@ -5,6 +5,18 @@ All notable changes to `knot-lite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Four of the five reports were the 0.7.9 rules applied in one more place; each fix extends the rule's one
+place and its enumerating test (`AGENTS.md`, "Invariants"), which gained a row for line numbers.
+
+### Fixed
+- **A blank flag counts as unset, like a blank variable** ([#38](https://github.com/raultov/knot-lite/issues/38)). `--repo-path ''` failed with "repository path '' does not exist" instead of using `KNOT_LITE_REPO_PATH`; `--repo-name ''` named the repository `""` and `--embed-model ''` was an unknown model. Every flag that overrides a variable now goes through `config::flag_value`, and a test lists every flag whose help names a variable.
+- **A pre-computed language whose files are all gone is reported as removed** ([#39](https://github.com/raultov/knot-lite/issues/39)). Its data was deleted with no warning and no entry in `lsp.languages`; the run now says `rust: earlier pre-computed data removed: no rust file is left`. Also reported now: a re-computation that gets no answer (a missing server after an edit) replacing earlier answers.
+- **`--lsp-precompute none` reports the data it removes, and `status` shows every language's diagnostic** ([#41](https://github.com/raultov/knot-lite/issues/41)). The removal notes were added to the warnings only for `auto` and `all`, and `status` (`index.details.lsp.languages.<lang>`) had no `diagnostic` field. Every removal now goes through one function, `precompute::with_removal_note`, whatever the policy, the servers or the reason; `status` shows the diagnostic in JSON and as a `pre-computed <lang>: …` line in the table.
+- **`explore_file` gives an edited file's entities their declaration line** ([#40](https://github.com/raultov/knot-lite/issues/40)). The live outline took the start of the server's range, which rust-analyzer starts at the doc comment (and jdtls at the Javadoc), so `summary` moved from line 4 to 3 when a comment was appended to the file. The lines now come from a fresh parse of the file, the convention of the index and `find_callers` (the name's line when the parser has no such declaration); an unindexed file follows it too.
+- **A known MCP method with params that do not fit gets `-32602`, not "method not found"** ([#42](https://github.com/raultov/knot-lite/issues/42)). The SDK reads a `tools/call` with `params` `{}`, `{"name":5}`, `"arguments":"x"` or without `_meta` as a custom request and answered `-32601`. Such a request of any method the schema types (`tools/call`, `tools/list`, `server/discover`, …) is now answered `-32602` with the schema's reason (``Invalid params for tools/call: missing field `_meta` ``); an unknown method still gets `-32601`. Changed answer: a request without `_meta` (also `tools/list`) used to get `-32601`.
+
 ## [0.7.9] - 2026-11-27
 
 Each fix below goes into the one place its rule lives and covers the reported input together with its
