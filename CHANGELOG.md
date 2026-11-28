@@ -5,7 +5,7 @@ All notable changes to `knot-lite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.10] - 2026-11-28
 
 Four of the five reports were the 0.7.9 rules applied in one more place; each fix extends the rule's one
 place and its enumerating test (`AGENTS.md`, "Invariants"), which gained a row for line numbers.
