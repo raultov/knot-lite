@@ -6,6 +6,7 @@ use async_lsp::lsp_types::SymbolKind;
 
 use super::explore::{KindFamily, family_of};
 use crate::index::load::LoadedIndex;
+use crate::index::shard::ShardLine;
 use crate::lsp::ops::TargetShape;
 use crate::lsp::outline::OutlineSymbol;
 
@@ -16,6 +17,32 @@ pub struct OutlineRow {
     pub symbol: OutlineSymbol,
     /// The record with the same name and family, nearest in line, if one exists.
     pub record: Option<usize>,
+    /// Its first and last lines (1-based) by the index's convention
+    /// ([`declaration_lines`]).
+    pub lines: (usize, usize),
+}
+
+/// The lines (1-based) of `symbol` by the convention of the index and of
+/// `find_callers`, the parser's: a server's range may start at the doc
+/// comment or the attributes above the declaration (rust-analyzer, jdtls).
+/// They are the lines of the innermost `fresh` record (a parse of the file
+/// as it is now) with the symbol's name and family that holds the symbol's
+/// name; without one, the name's line to the end of the server's range.
+pub fn declaration_lines(symbol: &OutlineSymbol, fresh: &[ShardLine]) -> (usize, usize) {
+    let name_line = symbol.selection_line0 as usize + 1;
+    let family = symbol_family(symbol.kind);
+    fresh
+        .iter()
+        .filter(|line| {
+            line.name == symbol.name
+                && family_of(&line.kind) == family
+                && (line.l0..=line.l1).contains(&name_line)
+        })
+        .min_by_key(|line| (line.l1 - line.l0, line.l0))
+        .map_or(
+            (name_line, (symbol.last_line0 as usize + 1).max(name_line)),
+            |line| (line.l0, line.l1),
+        )
 }
 
 /// The explore family of a server symbol: types, callables, or other
@@ -78,11 +105,14 @@ pub fn symbol_kind_label(kind: SymbolKind) -> String {
 
 /// Match every symbol to the unused record of `file` with the same name and
 /// family whose first line is nearest to the symbol's (ties: the earlier
-/// record). Symbols are matched in the server's order.
+/// record). Symbols are matched in the server's order; their lines come from
+/// [`declaration_lines`] over `fresh`, the records of a parse of the file as
+/// it is now (empty when there is none).
 pub fn match_symbols(
     index: &LoadedIndex,
     file: Option<&str>,
     symbols: Vec<OutlineSymbol>,
+    fresh: &[ShardLine],
 ) -> Vec<OutlineRow> {
     let mut free: Vec<usize> = file
         .and_then(|file| index.by_file.get(file))
@@ -98,7 +128,7 @@ pub fn match_symbols(
         .into_iter()
         .map(|symbol| {
             let family = symbol_family(symbol.kind);
-            let line1 = symbol.first_line0 as usize + 1;
+            let lines = declaration_lines(&symbol, fresh);
             let best = free
                 .iter()
                 .enumerate()
@@ -106,10 +136,14 @@ pub fn match_symbols(
                     let line = &index.records[**at].line;
                     line.name == symbol.name && family_of(&line.kind) == family
                 })
-                .min_by_key(|(_, at)| (index.records[**at].line.l0.abs_diff(line1), **at))
+                .min_by_key(|(_, at)| (index.records[**at].line.l0.abs_diff(lines.0), **at))
                 .map(|(slot, _)| slot);
             let record = best.map(|slot| free.remove(slot));
-            OutlineRow { symbol, record }
+            OutlineRow {
+                symbol,
+                record,
+                lines,
+            }
         })
         .collect()
 }
@@ -160,6 +194,7 @@ mod tests {
                 symbol("Widget", SymbolKind::FUNCTION, 40),
                 symbol("added", SymbolKind::FUNCTION, 50),
             ],
+            &[],
         );
         let ids: Vec<Option<&str>> = rows
             .iter()
@@ -175,8 +210,71 @@ mod tests {
     #[test]
     fn unindexed_file_matches_nothing() {
         let index = synthetic_index(vec![], &[]);
-        let rows = match_symbols(&index, None, vec![symbol("x", SymbolKind::FUNCTION, 0)]);
+        let rows = match_symbols(
+            &index,
+            None,
+            vec![symbol("x", SymbolKind::FUNCTION, 0)],
+            &[],
+        );
         assert_eq!(rows[0].record, None);
+    }
+
+    /// A symbol whose server range starts `above` lines over its name
+    /// (0-based line `name0`) and ends at `last0`.
+    fn ranged(name: &str, kind: SymbolKind, above: u32, name0: u32, last0: u32) -> OutlineSymbol {
+        OutlineSymbol {
+            first_line0: name0 - above,
+            last_line0: last0,
+            selection_line0: name0,
+            ..symbol(name, kind, name0)
+        }
+    }
+
+    /// The lines of a live outline follow the parser's convention, whatever
+    /// the server's range covers (#40): a doc comment (rust-analyzer), a
+    /// Javadoc over annotations (jdtls), nested and same-named symbols.
+    #[test]
+    fn outline_lines_follow_the_parser_not_the_server_range() {
+        let fresh = [
+            // `/// doc` on line 3, `pub fn summary` on line 4 (1-based).
+            entity("s", "rust_function", "summary", "r::summary", (4, 9)),
+            // Javadoc on 11–13, `@Override` on 14, `void run()` on 15.
+            entity("r", "method", "run", "A.run", (14, 18)),
+            // `impl Shape` 20–30 holding a method `area` 22–24; a free
+            // function `area` 40–42.
+            entity("i", "rust_impl", "Shape", "r::Shape", (20, 30)),
+            entity("a1", "rust_method", "area", "r::Shape::area", (22, 24)),
+            entity("a2", "rust_function", "area", "r::area", (40, 42)),
+            // A type named like a function.
+            entity("t", "rust_struct", "Widget", "r::Widget", (50, 52)),
+        ];
+        let cases = [
+            (ranged("summary", SymbolKind::FUNCTION, 1, 3, 8), (4, 9)),
+            (ranged("run", SymbolKind::METHOD, 4, 14, 17), (14, 18)),
+            (ranged("area", SymbolKind::METHOD, 1, 21, 23), (22, 24)),
+            (ranged("area", SymbolKind::FUNCTION, 2, 39, 41), (40, 42)),
+            // No record of that family: the name's line to the range's end.
+            (ranged("Widget", SymbolKind::FUNCTION, 1, 49, 51), (50, 52)),
+            // No record holds the name (an added declaration).
+            (ranged("added", SymbolKind::FUNCTION, 2, 60, 62), (61, 63)),
+        ];
+        for (symbol, expected) in &cases {
+            assert_eq!(declaration_lines(symbol, &fresh), *expected, "{symbol:?}");
+            assert_eq!(
+                declaration_lines(symbol, &[]),
+                (
+                    symbol.selection_line0 as usize + 1,
+                    symbol.last_line0 as usize + 1
+                ),
+                "without a parse: {symbol:?}"
+            );
+        }
+        let index = synthetic_index(vec![], &[]);
+        let symbols = cases.iter().map(|(symbol, _)| symbol.clone()).collect();
+        let rows = match_symbols(&index, None, symbols, &fresh);
+        let lines: Vec<(usize, usize)> = rows.iter().map(|row| row.lines).collect();
+        let expected: Vec<(usize, usize)> = cases.iter().map(|(_, lines)| *lines).collect();
+        assert_eq!(lines, expected);
     }
 
     #[test]

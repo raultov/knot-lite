@@ -386,14 +386,7 @@ fn live_for<'a>(
 /// else the indexed entities; then live reference counts.
 fn explore_indexed(ctx: &ExploreContext<'_>, file: &str, response: &mut ExploreResponse) {
     if is_stale(ctx, file) {
-        let parse_cfg = ParseConfig {
-            repo_root: ctx.lsp.repo_root.to_path_buf(),
-            custom_queries_path: None,
-            repo_name: ctx.repo.to_owned(),
-            include_config_files: false,
-            repo_path: ctx.lsp.repo_root.to_str().map(str::to_owned),
-        };
-        let fresh_file = crate::index::reparse::reparse(ctx.lsp.repo_root, file, &parse_cfg).ok();
+        let fresh_file = parse_now(ctx, file);
         let mapping = fresh_file
             .as_ref()
             .map(|f| match_all(ctx.index, file, &f.records));
@@ -413,7 +406,8 @@ fn explore_indexed(ctx: &ExploreContext<'_>, file: &str, response: &mut ExploreR
         if live.lang.is_some() {
             match live.outline() {
                 Ok(symbols) => {
-                    describe_outline(ctx, &live, symbols, response, fresh_file.as_ref());
+                    let rows = outline_rows(ctx, file, symbols, fresh_file.as_ref());
+                    describe_outline(ctx, &live, rows, response, fresh_file.as_ref());
                     response.outline.reason = Some("changed_since_index");
                     response.edits = ctx.edits.map(|e| super::callers::CallersEdits {
                         changed_files: e.stats().changed,
@@ -445,7 +439,8 @@ fn explore_unindexed(ctx: &ExploreContext<'_>, rel: &str, response: &mut Explore
     if live.lang.is_some() && on_disk_candidate(ctx.lsp.repo_root, rel) {
         match live.outline() {
             Ok(symbols) => {
-                describe_outline(ctx, &live, symbols, response, None);
+                let rows = outline_rows(ctx, rel, symbols, parse_now(ctx, rel).as_ref());
+                describe_outline(ctx, &live, rows, response, None);
                 response.outline.reason = Some("not_indexed");
                 response.resolution = "not_indexed";
                 response.file = Some(rel.to_owned());
@@ -458,6 +453,18 @@ fn explore_unindexed(ctx: &ExploreContext<'_>, rel: &str, response: &mut Explore
         "'{}' is not in the index; call list_files to see indexed paths.",
         ctx.requested
     ));
+}
+
+/// A parse of `rel` as it is now (`None` when it cannot be re-parsed).
+fn parse_now(ctx: &ExploreContext<'_>, rel: &str) -> Option<FreshFile> {
+    let parse_cfg = ParseConfig {
+        repo_root: ctx.lsp.repo_root.to_path_buf(),
+        custom_queries_path: None,
+        repo_name: ctx.repo.to_owned(),
+        include_config_files: false,
+        repo_path: ctx.lsp.repo_root.to_str().map(str::to_owned),
+    };
+    crate::index::reparse::reparse(ctx.lsp.repo_root, rel, &parse_cfg).ok()
 }
 
 /// Whether `file` differs from the content the index was built from.
@@ -624,20 +631,32 @@ fn finish_groups(
     numbered
 }
 
+/// The server's outline of `rel` matched to its indexed records, with the
+/// lines of `parsed`, a parse of the file as it is now (none: `None`).
+fn outline_rows(
+    ctx: &ExploreContext<'_>,
+    rel: &str,
+    symbols: Vec<OutlineSymbol>,
+    parsed: Option<&FreshFile>,
+) -> Vec<OutlineRow> {
+    let indexed_file = ctx.index.by_file.contains_key(rel).then_some(rel);
+    let parsed = parsed.map_or(&[][..], |file| &file.records);
+    match_symbols(ctx.index, indexed_file, symbols, parsed)
+}
+
 /// Fill the response from a server outline: matched symbols keep the record's
 /// identity (with current lines) and its indexed count as a start; unmatched
-/// ones are listed as `lsp:<kind>`. Then the symbols are counted live.
+/// ones are listed as `lsp:<kind>`. Then the symbols are counted live, with
+/// `fresh_file` as the overlay of their containers.
 fn describe_outline(
     ctx: &ExploreContext<'_>,
     live: &ExploreLive<'_>,
-    symbols: Vec<OutlineSymbol>,
+    rows: Vec<OutlineRow>,
     response: &mut ExploreResponse,
     fresh_file: Option<&FreshFile>,
 ) {
     let rel = live.rel;
     let index = ctx.index;
-    let indexed_file = index.by_file.contains_key(rel).then_some(rel);
-    let rows = match_symbols(index, indexed_file, symbols);
     let mut families: BTreeMap<KindFamily, Vec<(ExploreEntity, OutlineRow)>> = BTreeMap::new();
     let mut files = SourceFiles::new(ctx.lsp.repo_root);
     for row in rows {
@@ -692,10 +711,7 @@ fn outline_entity(
 ) -> (KindFamily, ExploreEntity) {
     let index = ctx.index;
     let symbol = &row.symbol;
-    let (l0, l1) = (
-        symbol.first_line0 as usize + 1,
-        symbol.last_line0 as usize + 1,
-    );
+    let (l0, l1) = row.lines;
     match row.record {
         Some(at) => {
             let line = &index.records[at].line;
