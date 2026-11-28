@@ -9,6 +9,16 @@ use clap::{Args, Parser, Subcommand};
 use crate::config::{CommonArgs, OutputFormat};
 use crate::lsp::precompute::{PrecomputePolicy, Selection};
 
+/// A count that cannot be zero: `0` is refused (it used to become 1), with
+/// the wording of the tool arguments' bounds.
+fn at_least_one(raw: &str) -> Result<usize, String> {
+    match raw.trim().parse::<usize>() {
+        Ok(0) => Err(format!("must be at least 1 (got {raw})")),
+        Ok(count) => Ok(count),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "knot-lite")]
 #[command(about = "Database-free code intelligence for one repository", long_about = None)]
@@ -41,12 +51,12 @@ pub struct IndexArgs {
     #[arg(long)]
     pub embed_model: Option<String>,
 
-    /// Parallel parser threads (default: available CPUs)
-    #[arg(short, long)]
+    /// Parallel parser threads, at least 1 (default: available CPUs)
+    #[arg(short, long, value_parser = at_least_one)]
     pub jobs: Option<usize>,
 
-    /// Passages per embedding call
-    #[arg(long, default_value_t = 128)]
+    /// Passages per embedding call, at least 1
+    #[arg(long, default_value_t = 128, value_parser = at_least_one)]
     pub batch_size: usize,
 
     /// No progress on stderr
@@ -106,10 +116,9 @@ pub enum Commands {
         /// Search query (e.g., 'user authentication', 'API error handling')
         query: String,
 
-        /// Maximum number of results to return (default: 5, max: 100;
-        /// larger values are clamped)
-        #[arg(short, long, default_value = "5")]
-        max_results: usize,
+        /// Maximum number of results to return (default: 5, from 1 to 100)
+        #[arg(short, long, default_value = "5", allow_negative_numbers = true)]
+        max_results: i64,
 
         /// Repository scope: one name, comma-separated list, or 'all'/'*'
         #[arg(short, long)]
@@ -142,10 +151,10 @@ pub enum Commands {
         #[arg(short, long)]
         repo: Option<String>,
 
-        /// Maximum number of resolved targets (default: 25, max: 500). Raise
-        /// when the response reports a truncated target list.
-        #[arg(short = 'm', long)]
-        max_targets: Option<usize>,
+        /// Maximum number of resolved targets (default: 25, from 1 to 500).
+        /// Raise when the response reports a truncated target list.
+        #[arg(short = 'm', long, allow_negative_numbers = true)]
+        max_targets: Option<i64>,
 
         /// Optional entity-kind filter for target resolution: 'all'/'*' to
         /// disable the default code-only scope (docs/config/build metadata
@@ -490,5 +499,21 @@ mod tests {
     #[test]
     fn no_subcommand_is_an_error() {
         assert!(Cli::try_parse_from(["knot-lite"]).is_err());
+    }
+
+    /// A count of `index` that cannot be zero is refused, not turned into 1.
+    #[test]
+    fn index_counts_must_be_at_least_one() {
+        for flag in ["--batch-size", "--jobs"] {
+            let error = Cli::try_parse_from(["knot-lite", "index", flag, "0"])
+                .err()
+                .unwrap_or_else(|| panic!("{flag} 0 is accepted"));
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{flag}"
+            );
+            assert!(Cli::try_parse_from(["knot-lite", "index", flag, "1"]).is_ok());
+        }
     }
 }

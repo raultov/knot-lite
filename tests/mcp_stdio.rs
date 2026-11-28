@@ -247,13 +247,23 @@ fn mcp_stdio_protocol_session() {
         call(6, "nope", "{}"),
         request(7, "tools/list", "{}"),
         call(8, "find_callers", r#"{"entity_name":""}"#),
+        call(
+            9,
+            "search_hybrid_context",
+            r#"{"query":"area","max_results":1000}"#,
+        ),
+        call(
+            10,
+            "find_callers",
+            r#"{"entity_name":"foo","max_targets":0}"#,
+        ),
     ];
     for request in &requests {
         writeln!(stdin, "{request}").expect("write request");
     }
     stdin.flush().expect("flush requests");
 
-    let responses = collect_responses(&rx, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let responses = collect_responses(&rx, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     stop(&mut child);
 
     assert_discover(&result_of(&responses["1"]));
@@ -281,6 +291,15 @@ fn mcp_stdio_protocol_session() {
     assert_eq!(
         error_text(&result_of(&responses["8"])),
         "invalid arguments for find_callers: 'entity_name' must be at least 1 character(s) long (got 0)"
+    );
+    // Numeric bounds too: rejected, never clamped.
+    assert_eq!(
+        error_text(&result_of(&responses["9"])),
+        "invalid arguments for search_hybrid_context: 'max_results' must be at most 100 (got 1000)"
+    );
+    assert_eq!(
+        error_text(&result_of(&responses["10"])),
+        "invalid arguments for find_callers: 'max_targets' must be at least 1 (got 0)"
     );
 }
 

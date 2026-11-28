@@ -9,7 +9,7 @@ use crate::models::params::SearchParams;
 #[rust_mcp_sdk::macros::mcp_tool(
     name = "search_hybrid_context",
     title = "Semantic search",
-    description = "Read-only semantic search over this repository's knot-lite index: code entities parsed by knot (functions, methods, types, documentation sections, …) and line-window chunks of files knot cannot parse (scripts, Makefiles, YAML, …). By default every record is ranked by cosine similarity with the query (embedded with the index's model). The server can be started with KNOT_LITE_SEARCH=hybrid for an opt-in hybrid ranking: candidates from cosine, a pass over definitions, names that match query words, a BM25 keyword channel over the indexed text and the callers of the best matches, ordered by knot's kind-aware re-rank fused with the keyword order (reciprocal-rank fusion). The response's 'ranking.mode' says which one answered; each result reports its score, cosine, keyword score and the channels that found it. Requires a knot-lite index (built with `knot-lite index`); call `status` to check. \n\nUsage: initial exploration when you do not know the names involved; follow up with explore_file and find_callers. \n\nFilters: 'kinds' accepts exact kinds or the aliases definition, callable, class/type, docs, config, plus 'chunk' and 'file' for the line-window records; 'path' is a repo-relative directory prefix matched on a path boundary or a glob (`*` one segment, `**` any depth, `?` one character). \n\nResult bound: 'max_results' is clamped to 100; there is no pagination.",
+    description = "Read-only semantic search over this repository's knot-lite index: code entities parsed by knot (functions, methods, types, documentation sections, …) and line-window chunks of files knot cannot parse (scripts, Makefiles, YAML, …). By default every record is ranked by cosine similarity with the query (embedded with the index's model). The server can be started with KNOT_LITE_SEARCH=hybrid for an opt-in hybrid ranking: candidates from cosine, a pass over definitions, names that match query words, a BM25 keyword channel over the indexed text and the callers of the best matches, ordered by knot's kind-aware re-rank fused with the keyword order (reciprocal-rank fusion). The response's 'ranking.mode' says which one answered; each result reports its score, cosine, keyword score and the channels that found it. Requires a knot-lite index (built with `knot-lite index`); call `status` to check. \n\nUsage: initial exploration when you do not know the names involved; follow up with explore_file and find_callers. \n\nFilters: 'kinds' accepts exact kinds or the aliases definition, callable, class/type, docs, config, plus 'chunk' and 'file' for the line-window records; 'path' is a repo-relative directory prefix matched on a path boundary or a glob (`*` one segment, `**` any depth, `?` one character). \n\nResult bound: 'max_results' is at most 100 (a value outside 1–100 is an error); there is no pagination.",
     read_only_hint = true,
     destructive_hint = false,
     idempotent_hint = true,
@@ -26,7 +26,7 @@ pub struct SearchHybridContextTool {
     pub query: String,
     /// Maximum number of results (default 5).
     #[json_schema(
-        description = "Maximum number of results to return (default: 5, max: 100; larger values are clamped).",
+        description = "Maximum number of results to return (default: 5, from 1 to 100).",
         minimum = 1,
         maximum = 100,
         default = 5

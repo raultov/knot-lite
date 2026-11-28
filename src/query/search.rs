@@ -33,7 +33,7 @@ const HYBRID_NOTE: &str = "Hybrid ranking: cosine + BM25 keyword channel, knot's
 pub struct SearchRequest<'a> {
     /// Query text (echoed in the response).
     pub query: &'a str,
-    /// Results to return (already clamped).
+    /// Results to return (already checked against the tool's bounds).
     pub max_results: usize,
     /// Expanded kind filter; empty = every record, tier-1 included.
     pub kinds: &'a [String],

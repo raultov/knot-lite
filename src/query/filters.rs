@@ -67,6 +67,8 @@ impl PathFilter {
 }
 
 /// Clamp an optional `i64` limit: `None` → `default`; below 1 → 1; above `max` → `max`.
+/// Both surfaces reject a value outside the tool's bounds before a runner sees
+/// it (`models::arguments`); this only guards direct library callers.
 pub fn clamp_i64(value: Option<i64>, default: usize, max: usize) -> usize {
     match value {
         None => default,

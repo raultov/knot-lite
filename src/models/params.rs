@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use crate::config::flag_value;
 use crate::index::layout::CommitMode;
 use crate::lsp::precompute::PrecomputeOptions;
 use crate::models::cli_args::IndexArgs;
@@ -43,7 +44,7 @@ impl IndexParams {
         Self {
             force: args.force,
             commit_mode,
-            embed_model: crate::config::flag_value(args.embed_model.as_deref()),
+            embed_model: flag_value(args.embed_model.as_deref()),
             jobs: args.jobs,
             batch_size: args.batch_size,
             quiet: args.quiet,
@@ -103,18 +104,19 @@ pub struct FilesParams {
 }
 
 impl SearchParams {
-    /// Map from the CLI `search` subcommand.
+    /// Map from the CLI `search` subcommand (checked by
+    /// `cli_tools::check_cli_arguments`; a blank optional flag is unset).
     pub fn from_cli(
         query: String,
-        max_results: usize,
-        kinds: Option<String>,
-        path: Option<String>,
+        max_results: i64,
+        kinds: Option<&str>,
+        path: Option<&str>,
     ) -> Self {
         Self {
             query,
-            max_results: Some(i64::try_from(max_results).unwrap_or(i64::MAX)),
-            kinds,
-            path,
+            max_results: Some(max_results),
+            kinds: flag_value(kinds),
+            path: flag_value(path),
         }
     }
 
@@ -133,17 +135,18 @@ impl SearchParams {
 }
 
 impl CallersParams {
-    /// Map from the CLI `callers` subcommand.
+    /// Map from the CLI `callers` subcommand (checked by
+    /// `cli_tools::check_cli_arguments`; a blank optional flag is unset).
     pub fn from_cli(
         entity_name: String,
-        max_targets: Option<usize>,
-        kinds: Option<String>,
+        max_targets: Option<i64>,
+        kinds: Option<&str>,
         no_lsp: bool,
     ) -> Self {
         Self {
             entity_name,
-            max_targets: max_targets.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
-            kinds,
+            max_targets,
+            kinds: flag_value(kinds),
             live_lsp: !no_lsp,
         }
     }
@@ -178,9 +181,11 @@ impl ExploreParams {
 }
 
 impl FilesParams {
-    /// Map from the CLI `files` subcommand.
-    pub fn from_cli(path: Option<String>) -> Self {
-        Self { path }
+    /// Map from the CLI `files` subcommand (a blank `--path` is unset).
+    pub fn from_cli(path: Option<&str>) -> Self {
+        Self {
+            path: flag_value(path),
+        }
     }
 
     /// Map from the `list_files` tool arguments.
@@ -248,8 +253,8 @@ mod tests {
         let params = SearchParams::from_cli(
             "user auth".to_string(),
             10,
-            Some("definition".to_string()),
-            Some("src/api".to_string()),
+            Some("definition"),
+            Some("src/api"),
         );
         assert_eq!(params.query, "user auth");
         assert_eq!(params.max_results, Some(10));
@@ -277,7 +282,17 @@ mod tests {
         assert_eq!(explore.file_path, "src/lib.rs");
         assert!(explore.include_markup);
 
-        let files = FilesParams::from_cli(Some("src/".to_string()));
+        let files = FilesParams::from_cli(Some("src/"));
         assert_eq!(files.path.as_deref(), Some("src/"));
+    }
+
+    /// A blank optional flag is unset, like a blank flag over a variable (#38).
+    #[test]
+    fn blank_optional_flags_are_unset() {
+        let search = SearchParams::from_cli("q".to_string(), 5, Some(""), Some(" "));
+        assert_eq!((search.kinds, search.path), (None, None));
+        let callers = CallersParams::from_cli("x".to_string(), None, Some("\t"), false);
+        assert_eq!(callers.kinds, None);
+        assert_eq!(FilesParams::from_cli(Some("")).path, None);
     }
 }

@@ -13,6 +13,20 @@ use thiserror::Error;
 /// Exit code used by the CLI for every [`QueryUnavailable`] diagnostic.
 pub const CLI_EXIT_QUERY_UNAVAILABLE: u8 = 2;
 
+/// Exit code of a CLI usage error, ours ([`InvalidArgument`]) as clap's.
+pub const CLI_EXIT_USAGE: u8 = 2;
+
+/// A CLI argument outside the constraints of the tool argument it maps to
+/// (`cli_tools::check_cli_arguments`): a usage error.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid value for {argument}: {problem}")]
+pub struct InvalidArgument {
+    /// How the CLI names the argument (`--max-results`, `<QUERY>`).
+    pub argument: String,
+    /// What is wrong, e.g. `must be at most 100 (got 1000)`.
+    pub problem: String,
+}
+
 /// Why the index cannot serve a query (tool-independent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexUnavailable {

@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::config::{Config, OutputFormat};
 use crate::mcp_handler::KnotLiteMcpHandler;
+use crate::models::arguments::check_arguments;
 use crate::models::repo_scope::check_repo_scope;
 use crate::query::session::QueryServices;
 use rust_mcp_sdk::schema::{CallToolError, CallToolRequestParams, CallToolResult, TextContent};
@@ -55,60 +56,30 @@ impl_tool_input!(
     status::StatusTool,
 );
 
-/// Deserialize tool arguments after validating them against the published
-/// string-length bounds and validating and removing `repo_name` (knot accepts
-/// arrays for it; the typed struct only models the string form).
+/// Deserialize tool arguments after checking every one against the published
+/// schema ([`check_arguments`]: types, numeric and length bounds, required
+/// ones), then validating and removing `repo_name`. A `repo_name` array is
+/// knot's documented form the schema does not model: it skips the check and
+/// goes to the scope check as it is.
 pub(crate) fn parse_args<T: ToolInput>(
     tool: &str,
     params: &CallToolRequestParams,
     served_repo: &str,
 ) -> Result<T, CallToolError> {
+    let invalid = |e: &dyn std::fmt::Display| {
+        CallToolError::from_message(format!("invalid arguments for {tool}: {e}"))
+    };
     let mut args = params.arguments.clone().unwrap_or_default();
-    if let Err(e) = check_string_lengths(&T::input_schema(), &args) {
-        return Err(CallToolError::from_message(format!(
-            "invalid arguments for {tool}: {e}"
-        )));
+    let repo_name = args.get("repo_name").cloned();
+    if repo_name.as_ref().is_some_and(Value::is_array) {
+        args.remove("repo_name");
     }
-    if let Err(e) = check_repo_scope(args.get("repo_name"), served_repo) {
+    check_arguments(&T::input_schema(), &mut args).map_err(|e| invalid(&e))?;
+    if let Err(e) = check_repo_scope(repo_name.as_ref(), served_repo) {
         return Err(CallToolError::from_message(format!("{tool}: {e}")));
     }
     args.remove("repo_name");
-    serde_json::from_value(Value::Object(args))
-        .map_err(|e| CallToolError::from_message(format!("invalid arguments for {tool}: {e}")))
-}
-
-/// Check every string argument against the `minLength` / `maxLength` its
-/// property declares in `schema` (counted in characters, as JSON Schema
-/// does). Numeric bounds are left to the runners, which clamp them.
-fn check_string_lengths(
-    schema: &Map<String, Value>,
-    args: &Map<String, Value>,
-) -> Result<(), String> {
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return Ok(());
-    };
-    for (name, value) in args {
-        let (Some(text), Some(property)) = (value.as_str(), properties.get(name)) else {
-            continue;
-        };
-        let length = u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
-        let bound = |key: &str| property.get(key).and_then(Value::as_u64);
-        if let Some(min) = bound("minLength")
-            && length < min
-        {
-            return Err(format!(
-                "'{name}' must be at least {min} character(s) long (got {length})"
-            ));
-        }
-        if let Some(max) = bound("maxLength")
-            && length > max
-        {
-            return Err(format!(
-                "'{name}' must be at most {max} characters long (got {length})"
-            ));
-        }
-    }
-    Ok(())
+    serde_json::from_value(Value::Object(args)).map_err(|e| invalid(&e))
 }
 
 /// Common body of the four query tools.
@@ -434,6 +405,18 @@ mod tests {
         let files = tool_named("list_files");
         let path = property(&files, "path");
         assert_eq!(path.get("maxLength").and_then(Value::as_u64), Some(500));
+
+        // The runners' defaults and caps are the published ones.
+        use crate::query::callers::{DEFAULT_MAX_TARGETS, MAX_TARGETS_CAP};
+        use crate::query::search::{DEFAULT_MAX_RESULTS, MAX_RESULTS_CAP};
+        let as_usize = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
+        for (field, default, cap) in [
+            (max_results, DEFAULT_MAX_RESULTS, MAX_RESULTS_CAP),
+            (max_targets, DEFAULT_MAX_TARGETS, MAX_TARGETS_CAP),
+        ] {
+            assert_eq!(as_usize(&field["default"]), Some(default), "{field}");
+            assert_eq!(as_usize(&field["maximum"]), Some(cap), "{field}");
+        }
     }
 
     #[test]
@@ -535,6 +518,247 @@ mod tests {
         args.insert("repo_name".to_string(), json!(["demo"]));
         let params = call_params("find_callers", args);
         parse_args::<FindCallersTool>("find_callers", &params, "demo").expect("array repo_name");
+    }
+
+    /// `parse_args` of the tool named `tool`, served repository `demo`.
+    fn parse_any(tool: &str, args: serde_json::Map<String, Value>) -> Result<(), String> {
+        use crate::mcp_tools::explore_file::ExploreFileTool;
+        use crate::mcp_tools::list_files::ListFilesTool;
+        use crate::mcp_tools::search_hybrid_context::SearchHybridContextTool;
+        use crate::mcp_tools::status::StatusTool;
+        let params = call_params(tool, args);
+        let outcome = match tool {
+            "search_hybrid_context" => {
+                parse_args::<SearchHybridContextTool>(tool, &params, "demo").map(drop)
+            }
+            "find_callers" => parse_args::<FindCallersTool>(tool, &params, "demo").map(drop),
+            "explore_file" => parse_args::<ExploreFileTool>(tool, &params, "demo").map(drop),
+            "list_files" => parse_args::<ListFilesTool>(tool, &params, "demo").map(drop),
+            "status" => parse_args::<StatusTool>(tool, &params, "demo").map(drop),
+            other => panic!("a new tool: add {other} here and to `cli_subcommand`"),
+        };
+        outcome.map_err(|e| e.to_string())
+    }
+
+    /// The CLI subcommand of a tool, if it has one with arguments.
+    fn cli_subcommand(tool: &str) -> Option<&'static str> {
+        match tool {
+            "search_hybrid_context" => Some("search"),
+            "find_callers" => Some("callers"),
+            "explore_file" => Some("explore"),
+            "list_files" => Some("files"),
+            _ => None,
+        }
+    }
+
+    /// A value `property` accepts: its lower bounds, or `demo` for the scope.
+    fn valid_value(name: &str, property: &Value) -> Value {
+        let types = property["type"].to_string();
+        if name == "repo_name" {
+            json!("demo")
+        } else if types.contains("integer") {
+            property.get("minimum").cloned().unwrap_or(json!(1))
+        } else if types.contains("boolean") {
+            json!(true)
+        } else {
+            let length = property["minLength"].as_u64().unwrap_or(1).max(1);
+            json!("a".repeat(usize::try_from(length).expect("length")))
+        }
+    }
+
+    /// The values just outside each bound `property` declares, and its
+    /// bounds themselves (which must pass).
+    fn bound_cases(property: &Value) -> (Vec<Value>, Vec<Value>) {
+        let (mut outside, mut inside) = (Vec::new(), Vec::new());
+        let text = |n: u64| json!("a".repeat(usize::try_from(n).expect("length")));
+        if let Some(min) = property["minimum"].as_i64() {
+            outside.push(json!(min - 1));
+            inside.push(json!(min));
+        }
+        if let Some(max) = property["maximum"].as_i64() {
+            outside.push(json!(max + 1));
+            inside.push(json!(max));
+        }
+        if let Some(min) = property["minLength"].as_u64().filter(|&min| min > 0) {
+            outside.push(text(min - 1));
+            inside.push(text(min));
+        }
+        if let Some(max) = property["maxLength"].as_u64() {
+            outside.push(text(max + 1));
+            inside.push(text(max));
+        }
+        (outside, inside)
+    }
+
+    /// The `knot-lite` argv for `subcommand` with `args` (the positional
+    /// first; booleans as switches).
+    fn cli_argv(subcommand: &str, args: &serde_json::Map<String, Value>) -> Vec<String> {
+        use clap::CommandFactory as _;
+        let cli = crate::models::cli_args::Cli::command();
+        let sub = cli.find_subcommand(subcommand).expect("subcommand");
+        let mut argv = vec!["knot-lite".to_owned(), subcommand.to_owned()];
+        let mut flags = Vec::new();
+        for (name, value) in args {
+            let arg = sub
+                .get_arguments()
+                .find(|arg| arg.get_id() == name.as_str())
+                .unwrap_or_else(|| {
+                    panic!("`{subcommand}` has no argument for the tool's '{name}'")
+                });
+            let text = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            match (arg.get_long(), value) {
+                (None, _) => argv.push(text),
+                (Some(long), Value::Bool(on)) => {
+                    if *on {
+                        flags.push(format!("--{long}"));
+                    }
+                }
+                (Some(long), _) => flags.extend([format!("--{long}"), text]),
+            }
+        }
+        argv.extend(flags);
+        argv
+    }
+
+    /// Whether the CLI turns `argv` down: clap itself, or the schema check.
+    fn cli_rejects(argv: &[String]) -> Result<(), String> {
+        use clap::Parser as _;
+        let cli = match crate::models::cli_args::Cli::try_parse_from(argv) {
+            Ok(cli) => cli,
+            Err(error) => return Err(error.to_string()),
+        };
+        crate::cli_tools::check_cli_arguments(&cli.command).map_err(|e| e.to_string())
+    }
+
+    /// The rule of the module: an argument outside the constraints its tool
+    /// publishes is rejected, naming it, on both surfaces; nothing is clamped
+    /// (#26, #27 for strings; the numeric bounds were clamped). Driven by the
+    /// published schemas, so a new argument is covered without listing it.
+    #[test]
+    fn every_argument_outside_its_schema_is_rejected_on_both_surfaces() {
+        let mut checked = 0;
+        for tool in all_tools() {
+            let schema = schema_map(&tool);
+            let properties = schema["properties"].as_object().expect("properties");
+            let required: Vec<&str> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|names| names.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let base: serde_json::Map<String, Value> = required
+                .iter()
+                .map(|name| ((*name).to_owned(), valid_value(name, &properties[*name])))
+                .collect();
+            for (name, property) in properties {
+                let argument = Argument {
+                    tool: &tool.name,
+                    name,
+                    required: required.contains(&name.as_str()),
+                    base: &base,
+                };
+                checked += argument.check_bounds(property);
+            }
+        }
+        assert!(checked >= 15, "the schemas lost their bounds: {checked}");
+    }
+
+    /// One tool argument under test, the tool's required ones set.
+    struct Argument<'a> {
+        tool: &'a str,
+        name: &'a str,
+        required: bool,
+        base: &'a serde_json::Map<String, Value>,
+    }
+
+    impl Argument<'_> {
+        fn with(&self, value: &Value) -> serde_json::Map<String, Value> {
+            let mut args = self.base.clone();
+            args.insert(self.name.to_owned(), value.clone());
+            args
+        }
+
+        /// The CLI subcommand that takes the argument (`--repo` is the scope
+        /// check's).
+        fn cli(&self) -> Option<&'static str> {
+            cli_subcommand(self.tool).filter(|_| self.name != "repo_name")
+        }
+
+        /// Both surfaces turn down the values just outside the argument's
+        /// bounds and take the bounds; how many outside values were checked.
+        fn check_bounds(&self, property: &Value) -> usize {
+            let (outside, inside) = bound_cases(property);
+            for value in &outside {
+                let error = parse_any(self.tool, self.with(value)).expect_err("outside");
+                assert!(
+                    error.contains(&format!("'{}' must be", self.name)),
+                    "{error}"
+                );
+                // A blank optional flag is unset on the CLI, not an error.
+                let blank_optional = value == "" && !self.required;
+                let Some(subcommand) = self.cli().filter(|_| !blank_optional) else {
+                    continue;
+                };
+                let argv = cli_argv(subcommand, &self.with(value));
+                let error = cli_rejects(&argv).expect_err(&format!("{argv:?}"));
+                assert!(error.starts_with("invalid value for"), "{error}");
+            }
+            for value in &inside {
+                // Within its bounds, a repository name that is not this one is
+                // still turned down by the scope check.
+                let accepted = parse_any(self.tool, self.with(value));
+                assert!(
+                    accepted.is_ok()
+                        || (self.name == "repo_name"
+                            && accepted
+                                .as_ref()
+                                .is_err_and(|e| e.contains("not served here"))),
+                    "a bound is accepted: {accepted:?}"
+                );
+                let Some(subcommand) = self.cli() else {
+                    continue;
+                };
+                let argv = cli_argv(subcommand, &self.with(value));
+                cli_rejects(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            }
+            outside.len()
+        }
+    }
+
+    /// Wrong types and integral floats, on the MCP side (the CLI's types are
+    /// clap's).
+    #[test]
+    fn arguments_of_the_wrong_type_are_rejected_and_integral_floats_accepted() {
+        use crate::mcp_tools::search_hybrid_context::SearchHybridContextTool;
+        let search = |max_results: Value| {
+            let mut args = args_with("query", "q");
+            args.insert("max_results".to_owned(), max_results);
+            args
+        };
+        for (value, problem) in [
+            (json!(2.5), "'max_results' must be an integer (got 2.5)"),
+            (json!("5"), "'max_results' must be an integer (got \"5\")"),
+            (json!(0), "'max_results' must be at least 1 (got 0)"),
+            (json!(1000), "'max_results' must be at most 100 (got 1000)"),
+        ] {
+            let error =
+                parse_error::<SearchHybridContextTool>("search_hybrid_context", search(value));
+            assert_eq!(
+                error,
+                format!("invalid arguments for search_hybrid_context: {problem}")
+            );
+        }
+        let params = call_params("search_hybrid_context", search(json!(7.0)));
+        let tool: SearchHybridContextTool =
+            parse_args("search_hybrid_context", &params, "demo").expect("7.0 is an integer");
+        assert_eq!(tool.max_results, Some(7));
+        let error =
+            parse_error::<SearchHybridContextTool>("search_hybrid_context", serde_json::Map::new());
+        assert_eq!(
+            error,
+            "invalid arguments for search_hybrid_context: 'query' is required"
+        );
     }
 
     #[test]

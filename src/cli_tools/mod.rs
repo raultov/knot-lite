@@ -17,10 +17,17 @@ pub use status::{
 use std::io::IsTerminal as _;
 
 use anyhow::Result;
+use serde_json::{Map, Value};
 
-use crate::config::Config;
-use crate::error::{CLI_EXIT_QUERY_UNAVAILABLE, QueryUnavailable};
+use crate::config::{Config, flag_value};
+use crate::error::{CLI_EXIT_QUERY_UNAVAILABLE, CLI_EXIT_USAGE, InvalidArgument, QueryUnavailable};
 use crate::lsp::pool::PoolSnapshot;
+use crate::mcp_tools::ToolInput as _;
+use crate::mcp_tools::explore_file::ExploreFileTool;
+use crate::mcp_tools::find_callers::FindCallersTool;
+use crate::mcp_tools::list_files::ListFilesTool;
+use crate::mcp_tools::search_hybrid_context::SearchHybridContextTool;
+use crate::models::arguments::check_arguments;
 use crate::models::cli_args::{Cli, Commands};
 use crate::models::params::{CallersParams, ExploreParams, FilesParams, IndexParams, SearchParams};
 use crate::models::repo_scope::check_repo_scope_str;
@@ -28,6 +35,7 @@ use crate::query::session::QueryServices;
 
 /// Run one CLI command and return its rendered output (printed by the binary).
 pub fn run_cli(cli: Cli) -> Result<String> {
+    check_cli_arguments(&cli.command)?;
     let cfg = Config::load_cli(&cli.common)?;
     match cli.command {
         Commands::Index(ref args) => {
@@ -53,8 +61,12 @@ pub fn run_cli(cli: Cli) -> Result<String> {
         } => {
             check_scope(&cfg, repo.as_deref())?;
             let services = QueryServices::real(&cfg.embed);
-            let params =
-                SearchParams::from_cli(query.clone(), max_results, kinds.clone(), path.clone());
+            let params = SearchParams::from_cli(
+                query.clone(),
+                max_results,
+                kinds.as_deref(),
+                path.as_deref(),
+            );
             let value = run_search_hybrid_context(&cfg, &services, &params)?;
             Ok(format_search_output(&value, output))
         }
@@ -69,7 +81,7 @@ pub fn run_cli(cli: Cli) -> Result<String> {
             check_scope(&cfg, repo.as_deref())?;
             let services = QueryServices::real(&cfg.embed);
             let params =
-                CallersParams::from_cli(entity_name.clone(), max_targets, kinds.clone(), no_lsp);
+                CallersParams::from_cli(entity_name.clone(), max_targets, kinds.as_deref(), no_lsp);
             let value = run_find_callers(&cfg, &services, &params)?;
             report_started_servers(&services);
             Ok(format_callers_output(&value, output))
@@ -93,7 +105,7 @@ pub fn run_cli(cli: Cli) -> Result<String> {
         } => {
             check_scope(&cfg, repo.as_deref())?;
             let services = QueryServices::real(&cfg.embed);
-            let params = FilesParams::from_cli(path.clone());
+            let params = FilesParams::from_cli(path.as_deref());
             let value = run_list_files(&cfg, &services, &params)?;
             Ok(format_files_output(&value, output))
         }
@@ -132,8 +144,113 @@ fn started_server_lines(snapshot: &PoolSnapshot) -> Vec<String> {
 pub fn exit_code_for(error: &anyhow::Error) -> u8 {
     if error.downcast_ref::<QueryUnavailable>().is_some() {
         CLI_EXIT_QUERY_UNAVAILABLE
+    } else if error.downcast_ref::<InvalidArgument>().is_some() {
+        CLI_EXIT_USAGE
     } else {
         1
+    }
+}
+
+/// Hold a query subcommand's arguments to the constraints its MCP tool
+/// publishes, with the check `parse_args` applies too
+/// ([`check_arguments`]): an argument outside them is a usage error naming
+/// the flag, never adjusted.
+pub fn check_cli_arguments(command: &Commands) -> std::result::Result<(), InvalidArgument> {
+    let Some(mut call) = tool_arguments(command) else {
+        return Ok(());
+    };
+    check_arguments(&call.schema, &mut call.args).map_err(|error| InvalidArgument {
+        argument: cli_name(call.subcommand, &error.name),
+        problem: error.problem,
+    })
+}
+
+/// A query subcommand as a call of its MCP tool.
+struct ToolCall {
+    /// The subcommand (`search`).
+    subcommand: &'static str,
+    /// The tool's published input schema.
+    schema: Map<String, Value>,
+    /// The arguments as the schema names them.
+    args: Map<String, Value>,
+}
+
+/// A query subcommand as its tool's call: a blank optional flag is left out
+/// (unset), `--repo` goes to the scope check.
+fn tool_arguments(command: &Commands) -> Option<ToolCall> {
+    let optional = |value: &Option<String>| flag_value(value.as_deref()).map(Value::from);
+    let (subcommand, schema, args) = match command {
+        Commands::Index(_) | Commands::Status { .. } => return None,
+        Commands::Search {
+            query,
+            max_results,
+            kinds,
+            path,
+            ..
+        } => (
+            "search",
+            SearchHybridContextTool::input_schema(),
+            vec![
+                ("query", Some(Value::from(query.as_str()))),
+                ("max_results", Some(Value::from(*max_results))),
+                ("kinds", optional(kinds)),
+                ("path", optional(path)),
+            ],
+        ),
+        Commands::Callers {
+            entity_name,
+            max_targets,
+            kinds,
+            ..
+        } => (
+            "callers",
+            FindCallersTool::input_schema(),
+            vec![
+                ("entity_name", Some(Value::from(entity_name.as_str()))),
+                ("max_targets", max_targets.map(Value::from)),
+                ("kinds", optional(kinds)),
+            ],
+        ),
+        Commands::Explore {
+            file_path,
+            include_markup,
+            ..
+        } => (
+            "explore",
+            ExploreFileTool::input_schema(),
+            vec![
+                ("file_path", Some(Value::from(file_path.as_str()))),
+                ("include_markup", Some(Value::from(*include_markup))),
+            ],
+        ),
+        Commands::Files { path, .. } => (
+            "files",
+            ListFilesTool::input_schema(),
+            vec![("path", optional(path))],
+        ),
+    };
+    let args = args
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+        .collect();
+    Some(ToolCall {
+        subcommand,
+        schema,
+        args,
+    })
+}
+
+/// How the CLI names the tool argument `name` of `subcommand`: its long
+/// flag (`--max-results`) or, for a positional one, `<QUERY>`.
+fn cli_name(subcommand: &str, name: &str) -> String {
+    let command = <Cli as clap::CommandFactory>::command();
+    let arg = command
+        .find_subcommand(subcommand)
+        .and_then(|sub| sub.get_arguments().find(|arg| arg.get_id() == name))
+        .map(|arg| arg.get_long().map(str::to_owned));
+    match arg {
+        Some(Some(long)) => format!("--{long}"),
+        _ => format!("<{}>", name.to_uppercase()),
     }
 }
 
