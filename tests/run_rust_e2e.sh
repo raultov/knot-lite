@@ -69,6 +69,8 @@ rc="$(cli R36a -- files -p 'src/**/*.rs' -o json)"; assert_rc R36a "files with s
 assert_jq R36a "exactly the fixture's sources, glob mode" "$(J R36a)" '.path_mode == "glob" and ([.files[].path] | sort) == ($want | sort)' --argjson want "$SRC_FILES"
 rc="$(cli R36b -- search "sum of the areas of every shape" -p 'src/g*.rs' -m 10 -o json)"; assert_rc R36b "search with a glob exits 0" 0 "$rc"
 assert_jq R36b "glob mode, every hit in src/geometry.rs" "$(J R36b)" '.filters.path_mode == "glob" and (.results|length) > 0 and all(.results[]; .file == "src/geometry.rs")'
+rc="$(cli R36d -- search "area" -m 1000 -o json)"; assert_rc R36d "max_results above its bound is a usage error" 2 "$rc"
+text_in R36d "the error names the flag and the bound" "$(E R36d)" 'invalid value for --max-results: must be at most 100 \(got 1000\)'
 rc="$(cli R36c -- files -p 'src/[x]' -o json)"; assert_rc R36c "a path with brackets is accepted" 0 "$rc"
 assert_jq R36c "brackets are a literal prefix that matches nothing" "$(J R36c)" '.path_mode == "prefix" and .total == 0'
 rc="$(cli R37a -- callers otal_are --no-lsp -o json)"; assert_rc R37a "callers with a substring exits 0" 0 "$rc"
