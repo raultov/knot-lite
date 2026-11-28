@@ -267,9 +267,15 @@ fn mcp_stdio_protocol_session() {
         "Unknown tool: nope"
     );
 
+    // A known method whose params lack `_meta`: invalid params, not "method not found" (#42).
     let no_meta = &responses["7"];
     let error = no_meta.get("error").expect("JSON-RPC error member");
-    assert_eq!(error.get("code").and_then(Value::as_i64), Some(-32601));
+    assert_eq!(error.get("code").and_then(Value::as_i64), Some(-32602));
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(message.contains("_meta"), "{message}");
 
     // Out-of-schema arguments are a tool error, checked before the index is opened.
     assert_eq!(

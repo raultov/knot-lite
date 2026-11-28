@@ -14,6 +14,10 @@
 //!   without `method`, a wrong `jsonrpc`, an `id` or `params` of the wrong
 //!   type): `-32600`, or `-32602` when only the shape of `params` is wrong,
 //!   with the request's `id` when it is a string or an integer;
+//! - a request of a method the schema types (`tools/call`, `tools/list`, …)
+//!   whose `params` object does not fit it: `-32602` with the schema's
+//!   reason (the SDK would read it as a custom request, "method not found",
+//!   which only an unknown method gets);
 //! - a batch (an array): MCP dropped JSON-RPC batching and the SDK ignores
 //!   them, so every request in it gets its own `-32600`.
 //!
@@ -25,10 +29,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rust_mcp_sdk::schema::RequestId;
 use rust_mcp_sdk::schema::schema_utils::McpMessage as _;
 use rust_mcp_sdk::schema::schema_utils::{
-    ClientMessage, ClientMessages, MessageFromServer, SdkError, ServerMessage, ServerMessages,
+    ClientJsonrpcRequest, ClientMessage, ClientMessages, MessageFromServer, SdkError,
+    ServerMessage, ServerMessages,
+};
+use rust_mcp_sdk::schema::{
+    CallToolRequest, ClientRequest, CompleteRequest, DiscoverRequest, GetPromptRequest,
+    ListPromptsRequest, ListResourceTemplatesRequest, ListResourcesRequest, ListToolsRequest,
+    ReadResourceRequest, RequestId, SubscriptionsListenRequest,
 };
 use rust_mcp_sdk::{
     IoStream, McpDispatch, MessageDispatcher, Transport, TransportDispatcher, TransportError,
@@ -121,6 +130,13 @@ fn classify(line: &[u8]) -> Incoming {
     match value {
         Value::Array(items) => Incoming::Rejected(batch_replies(&items)),
         Value::Object(_) => match serde_json::from_value::<ClientMessage>(value.clone()) {
+            // The SDK reads a request of a method the schema types whose
+            // params do not fit as a custom request: "method not found".
+            Ok(ClientMessage::Request(ClientJsonrpcRequest::Custom(request)))
+                if is_typed_method(&request.method) =>
+            {
+                Incoming::Rejected(vec![params_mismatch_reply(&value)])
+            }
             // The SDK reads a request whose id it cannot use (`null`, a
             // fraction, an object) as a notification and never answers it.
             Ok(message) if message.is_request() || !is_request_shaped(&value) => {
@@ -183,11 +199,7 @@ fn rejection(message: &Value) -> Option<String> {
             .get("params")
             .is_some_and(|params| params.is_object() || params.is_array());
     Some(if well_formed_but_for_params {
-        error_reply(
-            &id,
-            INVALID_PARAMS,
-            "Invalid params: the request's params do not fit its method",
-        )
+        params_mismatch_reply(message)
     } else {
         error_reply(
             &id,
@@ -195,6 +207,43 @@ fn rejection(message: &Value) -> Option<String> {
             "Invalid Request: not a JSON-RPC 2.0 request the server can read",
         )
     })
+}
+
+/// Whether `method` is one of the requests the schema types
+/// (`ClientRequest`): the SDK reads such a request whose params do not fit
+/// as a custom request, which only an unknown method may be.
+fn is_typed_method(method: &str) -> bool {
+    [
+        DiscoverRequest::method_value(),
+        ListResourcesRequest::method_value(),
+        ListResourceTemplatesRequest::method_value(),
+        ReadResourceRequest::method_value(),
+        SubscriptionsListenRequest::method_value(),
+        ListPromptsRequest::method_value(),
+        GetPromptRequest::method_value(),
+        ListToolsRequest::method_value(),
+        CallToolRequest::method_value(),
+        CompleteRequest::method_value(),
+    ]
+    .contains(&method)
+}
+
+/// The `-32602` reply to a request whose envelope is readable but whose
+/// `params` do not fit its method, with the schema's reason when the method
+/// is one it types.
+fn params_mismatch_reply(request: &Value) -> String {
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let reason = is_typed_method(method)
+        .then(|| serde_json::from_value::<ClientRequest>(request.clone()).err())
+        .flatten();
+    let message = match reason {
+        Some(reason) => format!("Invalid params for {method}: {reason}"),
+        None => "Invalid params: the request's params do not fit its method".to_owned(),
+    };
+    error_reply(&reply_id(request), INVALID_PARAMS, &message)
 }
 
 /// The replies to a batch: one per request in it, or one with `id: null`
@@ -546,10 +595,20 @@ mod tests {
         }
     }
 
+    /// The `_meta` every MCP 2026-07-28 request carries.
+    const META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+
+    /// A `tools/list` request the server serves.
+    fn tools_list(id: i64) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list","params":{{{META}}}}}"#)
+    }
+
     #[test]
     fn requests_and_blank_lines_are_told_apart() {
-        let request = br#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#;
-        assert!(matches!(classify(request), Incoming::Message(_)));
+        assert!(matches!(
+            classify(tools_list(3).as_bytes()),
+            Incoming::Message(_)
+        ));
         assert!(matches!(classify(b"  \r"), Incoming::Blank));
     }
 
@@ -607,6 +666,112 @@ mod tests {
         }
     }
 
+    /// A request of a method the schema types whose params object does not
+    /// fit is `-32602` with the schema's reason, never "method not found"
+    /// (#42); the same object for an unknown method is the server's to answer.
+    #[test]
+    fn a_typed_method_with_params_that_do_not_fit_is_invalid_params() {
+        let call = |id: &str, params: &str| {
+            format!(r#"{{"jsonrpc":"2.0","id":"{id}","method":"tools/call","params":{params}}}"#)
+        };
+        for (id, params) in [
+            (
+                "s22",
+                r#"{"name":"find_callers","arguments":"x"}"#.to_owned(),
+            ),
+            ("empty", "{}".to_owned()),
+            ("name", r#"{"name":5}"#.to_owned()),
+            (
+                "no-meta",
+                r#"{"name":"find_callers","arguments":{}}"#.to_owned(),
+            ),
+            (
+                "args",
+                format!(r#"{{"name":"find_callers","arguments":"x",{META}}}"#),
+            ),
+        ] {
+            let line = call(id, &params);
+            assert_eq!(
+                rejected(line.as_bytes()),
+                Some(vec![(Value::from(id), -32602)]),
+                "{line}"
+            );
+            let Incoming::Rejected(replies) = classify(line.as_bytes()) else {
+                unreachable!();
+            };
+            assert!(
+                replies[0].contains("Invalid params for tools/call: "),
+                "{replies:?}"
+            );
+        }
+        for method in TYPED_METHODS_FOR_TESTS {
+            let line =
+                format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{{"_meta":5}}}}"#);
+            assert_eq!(
+                rejected(line.as_bytes()),
+                Some(vec![(Value::from(7), -32602)]),
+                "{line}"
+            );
+        }
+        let fits = call(
+            "ok",
+            &format!(r#"{{"name":"find_callers","arguments":{{}},{META}}}"#),
+        );
+        let unknown = r#"{"jsonrpc":"2.0","id":8,"method":"tools/unknown","params":{"a":1}}"#;
+        for line in [fits.as_str(), unknown] {
+            assert!(
+                matches!(classify(line.as_bytes()), Incoming::Message(_)),
+                "{line}"
+            );
+        }
+    }
+
+    /// Every request method the schema types, through an exhaustive match:
+    /// a request type the schema adds stops this from compiling until it is
+    /// listed here and in `is_typed_method`.
+    const TYPED_METHODS_FOR_TESTS: [&str; 10] = [
+        "server/discover",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+        "subscriptions/listen",
+        "prompts/list",
+        "prompts/get",
+        "tools/list",
+        "tools/call",
+        "completion/complete",
+    ];
+
+    fn typed_method_of(request: &ClientRequest) -> &'static str {
+        match request {
+            ClientRequest::DiscoverRequest(_) => DiscoverRequest::method_value(),
+            ClientRequest::ListResourcesRequest(_) => ListResourcesRequest::method_value(),
+            ClientRequest::ListResourceTemplatesRequest(_) => {
+                ListResourceTemplatesRequest::method_value()
+            }
+            ClientRequest::ReadResourceRequest(_) => ReadResourceRequest::method_value(),
+            ClientRequest::SubscriptionsListenRequest(_) => {
+                SubscriptionsListenRequest::method_value()
+            }
+            ClientRequest::ListPromptsRequest(_) => ListPromptsRequest::method_value(),
+            ClientRequest::GetPromptRequest(_) => GetPromptRequest::method_value(),
+            ClientRequest::ListToolsRequest(_) => ListToolsRequest::method_value(),
+            ClientRequest::CallToolRequest(_) => CallToolRequest::method_value(),
+            ClientRequest::CompleteRequest(_) => CompleteRequest::method_value(),
+        }
+    }
+
+    #[test]
+    fn the_typed_methods_are_the_schema_requests() {
+        for method in TYPED_METHODS_FOR_TESTS {
+            assert!(is_typed_method(method), "{method}");
+        }
+        let list = tools_list(1);
+        let request: ClientRequest = serde_json::from_str(&list).expect("tools/list");
+        assert!(TYPED_METHODS_FOR_TESTS.contains(&typed_method_of(&request)));
+        assert!(!is_typed_method("tools/unknown"));
+    }
+
     /// Notifications and responses never get a reply, readable or not.
     #[test]
     fn unreadable_notifications_and_responses_get_no_reply() {
@@ -629,7 +794,7 @@ mod tests {
     #[test]
     fn a_rejected_request_is_answered_with_its_id_and_the_next_one_served() {
         let bad = r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":"x"}"#;
-        let good = r#"{"jsonrpc":"2.0","id":99,"method":"tools/list","params":{}}"#;
+        let good = tools_list(99);
         let batch = format!("[{good}]");
         let input = format!("{bad}\n{batch}\n{good}\n");
         let (replies, forwarded) = tokio::runtime::Builder::new_current_thread()
@@ -689,9 +854,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_over_cap_line_is_answered_and_the_next_one_served() {
-        let request = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
-        let input = format!("{}\n{request}\nnot json\n", "x".repeat(200));
-        let (replies, forwarded) = run_read_loop(input.as_bytes(), 100).await;
+        let request = tools_list(2);
+        let input = format!("{}\n{request}\nnot json\n", "x".repeat(400));
+        let (replies, forwarded) = run_read_loop(input.as_bytes(), 300).await;
         assert_eq!(forwarded, 1, "the request after the long line is served");
         assert_eq!(
             replies,
@@ -701,7 +866,7 @@ mod tests {
                     "id": null,
                     "error": {
                         "code": -32600,
-                        "message": "Invalid Request: message exceeds 100 bytes"
+                        "message": "Invalid Request: message exceeds 300 bytes"
                     }
                 }),
                 serde_json::from_str::<serde_json::Value>(PARSE_ERROR_REPLY).expect("json"),
