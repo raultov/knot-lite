@@ -59,8 +59,8 @@ Index flags:
 - `--force`: ignore reusable vectors and re-embed everything.
 - `--commit`: track `.knot-lite/` in git (writes `.gitattributes`). Default is `--gitignore`.
 - `--embed-model <model>`: embedding model choice (`AllMiniLML6V2` default, `BGEBaseENV15` opt-in).
-- `-j, --jobs <N>`: parallel parser threads.
-- `--batch-size <N>`: passages per embedding call (default: 128).
+- `-j, --jobs <N>`: parallel parser threads (at least 1; default: available CPUs).
+- `--batch-size <N>`: passages per embedding call (at least 1; default: 128).
 - `-q, --quiet`: suppress progress output on stderr.
 - `--lsp-precompute <auto|all|none>`: pre-compute language-server callers for widely used targets — `auto` = Java only (default), `all` = every language with a server, `none` = skip (and remove earlier data).
 - `--lsp-min-fanin <N>` (default 20), `--lsp-max-targets <N>` (200), `--lsp-budget-secs <N>` (600): which targets, how many, and how long per language.
@@ -383,9 +383,13 @@ integer and `null` otherwise, or `-32602` when only the shape of `params` is wro
 method (`tools/call`, `tools/list`, …) whose `params` object does not fit it (no `name`, `arguments` that
 are not an object, no `_meta`) gets `-32602` with the reason, while an unknown method gets `-32601`; a batch
 (an array) is not supported by MCP and gets one `-32600` per request in it. Only notifications (a `method` without an
-`id`), responses and blank lines get no reply. A string argument outside the `minLength` /
-`maxLength` its tool's `inputSchema` declares (an empty `entity_name`, a `query` over 500 characters, …)
-is a tool error (`isError: true`) naming the argument. Example for opencode 2 (`opencode.jsonc`):
+`id`), responses and blank lines get no reply. Every argument is checked against the constraints its tool's
+`inputSchema` declares (`type`, `minimum` / `maximum`, `minLength` / `maxLength`, `required`): one outside
+them (an empty `entity_name`, a `query` over 500 characters, `max_results` 0 or 1000, a `max_targets` of 2.5,
+a string where an integer is expected, a missing `query`) is a tool error (`isError: true`) naming the
+argument and the bound, never clamped; an integral float (`5.0`) counts as the integer it is. The CLI holds
+the same arguments to the same bounds, with exit code 2 (`--max-results 1000`, `search ''`); a blank optional
+flag there (`--kinds ''`) counts as unset. Example for opencode 2 (`opencode.jsonc`):
 
 ```jsonc
 {

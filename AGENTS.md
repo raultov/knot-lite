@@ -78,6 +78,7 @@ goes into that place and adds its case to that test, never into the caller that 
 | Every stdin line that calls for a reply gets exactly one (all but notifications, responses, blank lines), with the code of what is wrong (`-32602` for the params of a known method, `-32601` only for an unknown one) | `mcp_transport::classify` (`rejection`, `params_mismatch_reply`, `is_typed_method`) | `mcp_transport::tests::every_unreadable_line_that_calls_for_a_reply_gets_one`; `a_typed_method_with_params_that_do_not_fit_is_invalid_params` |
 | A language server never answers from a document older than its file | `LspSession::refresh_opened`, called by `lsp::target::run_target` before each request | `lsp::session::tests::refresh_reopens_edited_documents_and_closes_the_ones_that_are_gone` |
 | A report says what happened, read from the result; it never predicts it. Earlier pre-computed answers a run leaves none of are reported, whatever the policy, the servers or the reason | e.g. `precompute::with_removal_note` (every per-language path), read by `cli_tools::index::precompute_warnings` and the `status` details | `cli_tools::index::tests::a_policy_that_drops_a_language_says_its_data_was_removed` (add every new way data goes) |
+| An argument outside the constraints its tool's `inputSchema` declares (type, numeric and length bounds, required) is rejected naming it, on MCP and CLI alike; nothing is clamped or turned into a default | `models::arguments::check_arguments`, called by `mcp_tools::parse_args` and `cli_tools::check_cli_arguments` (CLI-only counts: `cli_args::at_least_one`) | `mcp_tools::tests::every_argument_outside_its_schema_is_rejected_on_both_surfaces` (driven by the published schemas) |
 | A line an answer reports follows the parser's convention (the declaration line, not the doc comment or attribute a server's range starts at) | `query::outline::declaration_lines` (lines of a fresh parse) | `query::outline::tests::outline_lines_follow_the_parser_not_the_server_range` |
 
 When a report names one input (a string `params`, an empty `KNOT_LITE_DRY_RUN`, a link to a
@@ -93,7 +94,7 @@ src/
 ├── error.rs          IndexUnavailable, QueryUnavailable (typed diagnostics, exit code 2)
 ├── utils.rs          logging (stderr only)
 ├── measure/          #[cfg(test)] #[ignore] measurement gates: phase2 (M1–M8), lsp (L1–L12), hybrid (H1–H3, M4r, M5r), explore (X1, X2), precompute (L13, L7s), edits (E1, R1, P1)
-├── models/           cli_args (clap), params (run_* contracts), repo_scope
+├── models/           cli_args (clap), params (run_* contracts), arguments (schema check of tool arguments), repo_scope
 ├── index/            layout, manifest, select, inventory, record_io, encode, shard, edges, lsp_records, chunk, build, reuse, load, search_aux (lazy BM25 + call graph), reparse (fresh file records)
 ├── lexicon/          tokenize (kl-lex-1), store (lexicon/<rel>.jsonl), bm25
 ├── embed/            EmbedBatch trait, EmbedSettings, FakeEmbedder, KnotEmbedder

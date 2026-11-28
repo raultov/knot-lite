@@ -5,6 +5,12 @@ All notable changes to `knot-lite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Every tool argument is held to the constraints its `inputSchema` publishes, numbers included, on MCP and CLI alike.** The string bounds were enforced since 0.7.8 (#26, #27), but `max_results` and `max_targets` outside their published `minimum` / `maximum` were clamped (`0` → 1, `1000` → 100), a wrong type got serde's wording, and the CLI ran `search ''` and clamped `--max-results`. One check, `models::arguments::check_arguments`, now reads the published schema (`type`, `minimum` / `maximum`, `minLength` / `maxLength`, `required`) for `parse_args` and for the CLI query subcommands: an argument outside it is a tool error (`isError: true`) or a usage error (exit code 2) naming the argument and the bound, e.g. `'max_results' must be at most 100 (got 1000)`. An integral float (`5.0`) counts as an integer, as JSON Schema says; a blank optional CLI flag (`--kinds ''`) counts as unset. The descriptions no longer promise clamping. A test driven by the published schemas checks every bound of every tool on both surfaces.
+- **`index --batch-size 0` and `--jobs 0` are refused** instead of being turned into 1.
+
 ## [0.7.10] - 2026-11-28
 
 Four of the five reports were the 0.7.9 rules applied in one more place; each fix extends the rule's one
