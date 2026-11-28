@@ -8,7 +8,8 @@
 //! **Every** variable is read through one lookup ([`layered`]), so the rule
 //! is the same for all of them: the process environment first, then the
 //! `.env` file, and a value that is empty or blank counts as unset at each
-//! level. clap reads no environment variable. The one exception is
+//! level, the flags that override a variable included ([`flag_value`]). clap
+//! reads no environment variable. The one exception is
 //! [`CONFIG_DIR_ENV`], which says where the `.env` file is and can therefore
 //! only come from the process environment. The README table of variables is
 //! checked against this module by `documented_variables_are_the_ones_read`.
@@ -39,6 +40,12 @@ pub const DRY_RUN_ENV: &str = "KNOT_LITE_DRY_RUN";
 /// Key of the log filter (`tracing`'s directive syntax).
 pub const LOG_ENV: &str = "RUST_LOG";
 
+/// Whether a value counts as set at its level (flag, process environment,
+/// `.env`): it is not empty or blank.
+fn is_set(value: &str) -> bool {
+    !value.trim().is_empty()
+}
+
 /// The lookup every setting goes through: the process environment (`env`),
 /// then the knot-lite `.env` file (`dotenv`). A value that is empty or blank
 /// counts as unset in either, so `KEY=` never hides the `.env` value or the
@@ -47,12 +54,19 @@ pub fn layered<'a>(
     env: &'a dyn Fn(&str) -> Option<String>,
     dotenv: &'a BTreeMap<String, String>,
 ) -> impl Fn(&str) -> Option<String> + 'a {
-    let set = |value: &String| !value.trim().is_empty();
     move |key: &str| {
         env(key)
-            .filter(set)
-            .or_else(|| dotenv.get(key).filter(|value| set(value)).cloned())
+            .filter(|value| is_set(value))
+            .or_else(|| dotenv.get(key).filter(|value| is_set(value)).cloned())
     }
+}
+
+/// The flag level of the precedence, for every flag that overrides a
+/// variable (`--repo-path`, `--repo-name`, `--embed-model`): its value unless
+/// it is empty or blank, so `--repo-path ''` falls back like
+/// `KNOT_LITE_REPO_PATH=` does.
+pub fn flag_value(flag: Option<&str>) -> Option<String> {
+    flag.filter(|value| is_set(value)).map(str::to_owned)
 }
 
 /// The value of a boolean switch: `on|off`, `true|false`, `yes|no`, `1|0`
@@ -277,10 +291,10 @@ pub fn resolve(args: &CommonArgs, dry_run: bool, inputs: &ResolveInputs<'_>) -> 
     } = *inputs;
     let lookup = layered(env, dotenv);
 
-    let path_choice = args.repo_path.clone().or_else(|| lookup(REPO_PATH_ENV));
+    let path_choice = flag_value(args.repo_path.as_deref()).or_else(|| lookup(REPO_PATH_ENV));
     let repo_path = resolve_repo_path(path_choice.as_deref(), dry_run, cwd)?;
 
-    let name_choice = args.repo_name.clone().or_else(|| lookup(REPO_NAME_ENV));
+    let name_choice = flag_value(args.repo_name.as_deref()).or_else(|| lookup(REPO_NAME_ENV));
     let repo_name = resolve_repo_name(name_choice.as_deref(), &repo_path);
 
     Ok(Config {
@@ -335,7 +349,7 @@ fn resolve_repo_name(choice: Option<&str>, repo_path: &Path) -> String {
 /// Never the current working directory: an empty or blank value counts as
 /// unset (an empty [`CONFIG_DIR_ENV`] would otherwise name `./.env`).
 pub fn env_path_from(get: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let set = |key: &str| get(key).filter(|value| !value.trim().is_empty());
+    let set = |key: &str| get(key).filter(|value| is_set(value));
     if let Some(dir) = set(CONFIG_DIR_ENV) {
         return Some(PathBuf::from(dir).join(".env"));
     }
@@ -413,6 +427,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     /// Resolve with a map-backed environment, a fixed temp dir and no `.env`.
@@ -694,6 +710,82 @@ mod tests {
         assert_ne!(cfg.repo_name, "");
         assert_eq!(cfg.lsp_overrides.rust, None);
         assert!(cfg.lsp.enabled);
+    }
+
+    /// The long names of the `knot-lite` flags whose help names a variable
+    /// they override, in every subcommand.
+    fn flags_over_variables() -> BTreeSet<String> {
+        fn walk(command: &clap::Command, out: &mut BTreeSet<String>) {
+            for arg in command.get_arguments() {
+                let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
+                if help.contains("KNOT_LITE_")
+                    && let Some(long) = arg.get_long()
+                {
+                    out.insert(long.to_owned());
+                }
+            }
+            for sub in command.get_subcommands() {
+                walk(sub, out);
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(
+            &<crate::models::cli_args::Cli as clap::CommandFactory>::command(),
+            &mut out,
+        );
+        out
+    }
+
+    /// A blank flag counts as unset like a blank variable (#38), for every
+    /// flag that overrides a variable: the variable, then the default, apply.
+    #[test]
+    fn every_flag_over_a_variable_counts_a_blank_value_as_unset() {
+        use clap::Parser as _;
+
+        use crate::models::cli_args::{Cli, Commands};
+        use crate::models::params::IndexParams;
+
+        assert_eq!(
+            flags_over_variables(),
+            BTreeSet::from(["repo-path", "repo-name", "embed-model"].map(str::to_owned)),
+            "a new flag over a variable: add its blank case below"
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tempfile::tempdir().expect("tempdir");
+        let dotenv = dotenv_of(&[
+            (REPO_PATH_ENV, repo.path().to_string_lossy().as_ref()),
+            (REPO_NAME_ENV, "from-dotenv"),
+        ]);
+        for blank in ["", " ", "\t"] {
+            let cli = Cli::try_parse_from([
+                "knot-lite",
+                "--repo-path",
+                blank,
+                "--repo-name",
+                blank,
+                "index",
+                "--embed-model",
+                blank,
+            ])
+            .expect("parse");
+            let cfg = resolve_with(&cli.common, false, &[], &dotenv, tmp.path()).expect("resolve");
+            assert_eq!(
+                cfg.repo_path,
+                std::fs::canonicalize(repo.path()).expect("canon")
+            );
+            assert_eq!(cfg.repo_name, "from-dotenv");
+            let cfg = resolve_with(&cli.common, false, &[], &BTreeMap::new(), tmp.path())
+                .expect("resolve");
+            assert_eq!(
+                cfg.repo_path,
+                std::fs::canonicalize(tmp.path()).expect("canon")
+            );
+            assert_ne!(cfg.repo_name.trim(), "");
+            let Commands::Index(args) = &cli.command else {
+                panic!("index");
+            };
+            assert_eq!(IndexParams::from_cli(args).embed_model, None, "{blank:?}");
+        }
     }
 
     #[test]

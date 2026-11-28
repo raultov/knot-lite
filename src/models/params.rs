@@ -43,7 +43,7 @@ impl IndexParams {
         Self {
             force: args.force,
             commit_mode,
-            embed_model: args.embed_model.clone(),
+            embed_model: crate::config::flag_value(args.embed_model.as_deref()),
             jobs: args.jobs,
             batch_size: args.batch_size,
             quiet: args.quiet,
