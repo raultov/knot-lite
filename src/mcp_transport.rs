@@ -12,8 +12,9 @@
 //!   never read, so its id is unknown);
 //! - JSON that is no JSON-RPC message the server reads (a scalar, an object
 //!   without `method`, a wrong `jsonrpc`, an `id` or `params` of the wrong
-//!   type): `-32600`, or `-32602` when only the shape of `params` is wrong,
-//!   with the request's `id` when it is a string or an integer;
+//!   type, an integer `id` above `i64`): `-32600`, or `-32602` when only the
+//!   shape of `params` is wrong, with the request's `id` when it is a string
+//!   or an integer;
 //! - a request of a method the schema types (`tools/call`, `tools/list`, …)
 //!   whose `params` object does not fit it: `-32602` with the schema's
 //!   reason (the SDK would read it as a custom request, "method not found",
@@ -191,10 +192,9 @@ fn rejection(message: &Value) -> Option<String> {
     if !expects_reply(message) {
         return None;
     }
-    let id = reply_id(message);
     let well_formed_but_for_params = message.get("jsonrpc") == Some(&Value::from("2.0"))
         && message.get("method").is_some_and(Value::is_string)
-        && !id.is_null()
+        && has_readable_id(message)
         && message
             .get("params")
             .is_some_and(|params| params.is_object() || params.is_array());
@@ -202,11 +202,20 @@ fn rejection(message: &Value) -> Option<String> {
         params_mismatch_reply(message)
     } else {
         error_reply(
-            &id,
+            &reply_id(message),
             INVALID_REQUEST,
             "Invalid Request: not a JSON-RPC 2.0 request the server can read",
         )
     })
+}
+
+/// Whether the SDK can read the `id` of `message` (a string or an integer
+/// that fits `i64`). An integer above `i64::MAX` is echoed in the reply but
+/// is still an envelope the server cannot read, whatever its `params` (#43).
+fn has_readable_id(message: &Value) -> bool {
+    message
+        .get("id")
+        .is_some_and(|id| serde_json::from_value::<RequestId>(id.clone()).is_ok())
 }
 
 /// Whether `method` is one of the requests the schema types
@@ -605,10 +614,12 @@ mod tests {
 
     #[test]
     fn requests_and_blank_lines_are_told_apart() {
-        assert!(matches!(
-            classify(tools_list(3).as_bytes()),
-            Incoming::Message(_)
-        ));
+        for id in [3, i64::MAX, i64::MIN] {
+            assert!(matches!(
+                classify(tools_list(id).as_bytes()),
+                Incoming::Message(_)
+            ));
+        }
         assert!(matches!(classify(b"  \r"), Incoming::Blank));
     }
 
@@ -644,6 +655,20 @@ mod tests {
             ),
             (
                 r#"{"jsonrpc":"2.0","id":{"a":1},"method":"tools/list"}"#,
+                vec![(Value::Null, -32600)],
+            ),
+            // An integer id the SDK cannot read (above i64) is the envelope's
+            // fault, not the params', which fit here (#43); it is echoed.
+            (
+                r#"{"jsonrpc":"2.0","id":9223372036854775808,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+                vec![(Value::from(9_223_372_036_854_775_808_u64), -32600)],
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"tools/call","params":{"name":"find_callers","arguments":{}}}"#,
+                vec![(Value::from(u64::MAX), -32600)],
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":-9223372036854775809,"method":"tools/list","params":{}}"#,
                 vec![(Value::Null, -32600)],
             ),
             // Not a JSON-RPC message at all.
