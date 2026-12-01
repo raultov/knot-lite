@@ -16,8 +16,9 @@ pub const KNOT_VERSION: &str = "1.16.2";
 /// The only embedding encoding this version writes (P2-D5).
 pub const ENCODING_I8PV_B64: &str = "i8pv_b64";
 
-/// The only fields [`read_index_state`] reads; unknown fields are ignored so
-/// the manifest can grow without breaking `status`.
+/// The fields [`read_index_state`] reads first, to tell a manifest of another
+/// schema from a damaged one; unknown fields are ignored so the manifest can
+/// grow without breaking `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ManifestHeader {
     /// Manifest schema identifier, e.g. [`MANIFEST_SCHEMA_V1`].
@@ -256,6 +257,8 @@ pub enum IndexState {
 }
 
 /// Read the index state from the manifest. Never creates directories or files.
+/// A v1 manifest is `Present` only when it parses as a whole [`Manifest`], as
+/// the queries read it; otherwise it is `Invalid` with the reason.
 pub fn read_index_state(layout: &IndexLayout) -> IndexState {
     let text = match std::fs::read_to_string(&layout.manifest) {
         Ok(text) => text,
@@ -267,18 +270,19 @@ pub fn read_index_state(layout: &IndexLayout) -> IndexState {
         }
     };
     match toml::from_str::<ManifestHeader>(&text) {
-        Ok(header) => {
-            if header.schema == MANIFEST_SCHEMA_V1 {
-                IndexState::Present {
-                    schema: header.schema,
-                    knot_lite_version: header.knot_lite_version,
-                }
-            } else {
-                IndexState::Unsupported {
-                    schema: header.schema,
-                }
-            }
-        }
+        Ok(header) if header.schema != MANIFEST_SCHEMA_V1 => IndexState::Unsupported {
+            schema: header.schema,
+        },
+        // Present only when the queries can read it too (#44).
+        Ok(header) => match toml::from_str::<Manifest>(&text) {
+            Ok(_) => IndexState::Present {
+                schema: header.schema,
+                knot_lite_version: header.knot_lite_version,
+            },
+            Err(e) => IndexState::Invalid {
+                error: one_line(&e.to_string()),
+            },
+        },
         Err(e) => IndexState::Invalid {
             error: one_line(&e.to_string()),
         },
@@ -423,18 +427,62 @@ mod tests {
     #[test]
     fn present_for_v1_manifest() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        // Unknown fields and extra tables must be ignored (Phase 2 compatibility).
-        write_manifest(
-            &tmp,
-            "schema = \"knot-lite/manifest/v1\"\nknot_lite_version = \"0.1.0\"\n\n[embedding]\nmodel = \"x\"\n",
-        );
+        // Unknown fields and extra tables must be ignored (forward compatibility).
+        write_manifest(&tmp, &sample_with_unknown_fields());
         assert_eq!(
             read_index_state(&layout_for(&tmp)),
             IndexState::Present {
                 schema: MANIFEST_SCHEMA_V1.to_string(),
-                knot_lite_version: "0.1.0".to_string(),
+                knot_lite_version: "0.2.0".to_string(),
             }
         );
+    }
+
+    /// A v1 manifest the queries cannot read is `Invalid` with the reason,
+    /// never `Present` (#44): a missing required field, a wrong type, a
+    /// header without the rest.
+    #[test]
+    fn v1_manifest_the_queries_cannot_read_is_invalid() {
+        let full = toml::to_string(&sample_manifest()).expect("serialise");
+        let without = |field: &str| -> String {
+            let key = format!("{field} =");
+            let text: String = full
+                .lines()
+                .filter(|line| !line.starts_with(&key))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            assert_ne!(text, full, "{field} must be in the fixture");
+            text
+        };
+        let mut cases: Vec<(String, &str)> = [
+            "knot_version",
+            "repo_name",
+            "created_at",
+            "updated_at",
+            "source_fingerprint",
+            "commit_mode",
+        ]
+        .into_iter()
+        .map(|field| (without(field), field))
+        .collect();
+        cases.push((full.replacen("dim = 384", "dim = \"384\"", 1), "dim"));
+        cases.push((
+            "schema = \"knot-lite/manifest/v1\"\nknot_lite_version = \"0.1.0\"\n".to_owned(),
+            "knot_version",
+        ));
+        for (text, named) in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            write_manifest(&tmp, &text);
+            let layout = layout_for(&tmp);
+            match read_index_state(&layout) {
+                IndexState::Invalid { error } => {
+                    assert!(error.contains(named), "{named}: {error}");
+                    assert!(!error.contains('\n'), "{error}");
+                }
+                other => panic!("{named}: expected Invalid, got {other:?}"),
+            }
+            assert!(read_manifest(&layout.manifest).is_err(), "{named}");
+        }
     }
 
     #[test]
@@ -612,14 +660,19 @@ mod tests {
         );
     }
 
+    /// [`sample_manifest`] with a scalar and a table this version does not know.
+    fn sample_with_unknown_fields() -> String {
+        let text = toml::to_string(&sample_manifest()).expect("serialise");
+        let mut text = text.replacen("commit_mode", "future_scalar = 1\ncommit_mode", 1);
+        text.push_str("\n[future_table]\nkey = \"value\"\n");
+        text
+    }
+
     #[test]
     fn extra_fields_are_ignored_by_full_reader() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let layout = layout_for(&tmp);
-        let mut text = toml::to_string(&sample_manifest()).expect("serialise");
-        text = text.replacen("commit_mode", "future_scalar = 1\ncommit_mode", 1);
-        text.push_str("\n[future_table]\nkey = \"value\"\n");
-        write_manifest(&tmp, &text);
+        write_manifest(&tmp, &sample_with_unknown_fields());
         assert_eq!(
             read_manifest(&layout.manifest).expect("read"),
             sample_manifest()
