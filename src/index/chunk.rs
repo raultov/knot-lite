@@ -1,6 +1,6 @@
 //! Tier-1 files: text files knot cannot parse (or parsed to zero entities)
 //! whose content is still worth a vector (Phase 0 T9.3). This module owns the
-//! tier-1 policy (allow-list, size cap) and the line-window chunker.
+//! tier-1 policy (allow-list, size cap, text check) and the line-window chunker.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -9,7 +9,7 @@ use anyhow::Context as _;
 
 use super::select::Selection;
 use super::shard::{KIND_CHUNK, KIND_FILE};
-use crate::capability::scan::is_lock_file;
+use crate::capability::scan::{ExcludeReason, exclude_reason};
 
 /// Windows of 60 lines with 10 lines of overlap (T9.3).
 const WINDOW_LINES: usize = 60;
@@ -106,12 +106,31 @@ pub fn is_tier1_name(path: &Path) -> bool {
     TIER1_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
-/// Whether `path` is eligible for tier 1: allow-listed name, not a lock file
-/// and at most [`MAX_TIER1_BYTES`].
+/// Why a file knot does not parse gets nothing from the index, or `None`
+/// when it is tier 1. The one rule of tier 1: the index selects with it and
+/// `status` counts with it (#45). First [`exclude_reason`] (lock file, over
+/// 500 KiB, a NUL byte), then a name outside the allow-list
+/// (`Unsupported`), over [`MAX_TIER1_BYTES`] (`TooLarge`) and not UTF-8
+/// text (`Binary`, the chunker reads text only).
+pub fn tier1_exclusion(path: &Path) -> Option<ExcludeReason> {
+    if let Some(reason) = exclude_reason(path) {
+        return Some(reason);
+    }
+    if !is_tier1_name(path) {
+        return Some(ExcludeReason::Unsupported);
+    }
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_TIER1_BYTES) {
+        return Some(ExcludeReason::TooLarge);
+    }
+    match std::fs::read(path) {
+        Ok(bytes) if std::str::from_utf8(&bytes).is_ok() => None,
+        _ => Some(ExcludeReason::Binary),
+    }
+}
+
+/// Whether `path` is eligible for tier 1 ([`tier1_exclusion`] finds no reason).
 pub fn is_tier1_candidate(path: &Path) -> bool {
-    is_tier1_name(path)
-        && !is_lock_file(path)
-        && std::fs::metadata(path).is_ok_and(|meta| meta.len() <= MAX_TIER1_BYTES)
+    tier1_exclusion(path).is_none()
 }
 
 /// One vectorised line window (or file summary) of a tier-1 file.

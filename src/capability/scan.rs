@@ -2,8 +2,9 @@
 //!
 //! Read-only (P1-D11): scanning never writes into the analysed repository.
 //! The walk mirrors knot's `discover_files` ignore settings; knot's parsed set
-//! decides [`FileClass::Parsed`], the remaining regular files are classified as
-//! files-only or excluded.
+//! decides [`FileClass::Parsed`], the remaining regular files are files-only
+//! or excluded by the index's tier-1 rule
+//! ([`crate::index::chunk::tier1_exclusion`]).
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 
 use super::languages::label_for;
+use crate::index::chunk::tier1_exclusion;
 
 /// Mirrors knot `input.rs` `MAX_FILE_SIZE` (private there).
 pub const MAX_FILE_BYTES: u64 = 500 * 1024;
@@ -47,16 +49,40 @@ pub const NO_EXTENSION_KEY: &str = "(no extension)";
 /// Bytes sniffed for NUL characters when classifying binary files.
 const SNIFF_BYTES: u64 = 8 * 1024;
 
-/// Why a file is excluded from parsing (tier 0).
+/// Why the index describes nothing of a file (tier 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExcludeReason {
-    /// Contains NUL bytes in the first [`SNIFF_BYTES`] bytes.
+    /// Contains NUL bytes in the first [`SNIFF_BYTES`] bytes, or (a tier-1
+    /// name) is not UTF-8 text.
     Binary,
-    /// Larger than [`MAX_FILE_BYTES`].
+    /// Larger than [`MAX_FILE_BYTES`], or (a tier-1 name) than
+    /// [`crate::index::chunk::MAX_TIER1_BYTES`].
     TooLarge,
     /// A lock file (see [`LOCK_FILE_NAMES`]).
     LockFile,
+    /// No parser, and a name outside the tier-1 allow-list.
+    Unsupported,
+}
+
+impl ExcludeReason {
+    /// Every reason, in the order `status` lists them.
+    pub const ALL: [Self; 4] = [
+        Self::Binary,
+        Self::LockFile,
+        Self::TooLarge,
+        Self::Unsupported,
+    ];
+
+    /// The key of the reason in `excluded.by_reason` (its serde name).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Binary => "binary",
+            Self::TooLarge => "too_large",
+            Self::LockFile => "lock_file",
+            Self::Unsupported => "unsupported",
+        }
+    }
 }
 
 /// Classification of one regular file in the repository.
@@ -150,17 +176,19 @@ fn walk_filtered(
         .build()
 }
 
+/// A file knot does not parse is files-only exactly when the index selects
+/// it for tier 1 (one rule, [`tier1_exclusion`]).
 fn classify(path: &Path, parsed: &HashSet<PathBuf>) -> FileClass {
     if parsed.contains(path) {
         return FileClass::Parsed {
             label: label_for(path),
         };
     }
-    if let Some(reason) = exclude_reason(path) {
-        return FileClass::Excluded(reason);
-    }
-    FileClass::FilesOnly {
-        key: files_only_key(path),
+    match tier1_exclusion(path) {
+        Some(reason) => FileClass::Excluded(reason),
+        None => FileClass::FilesOnly {
+            key: files_only_key(path),
+        },
     }
 }
 
@@ -404,6 +432,104 @@ mod tests {
             .collect();
         after.sort();
         assert_eq!(before, after);
+    }
+
+    /// The rule of #45: a file knot does not parse is files-only in `status`
+    /// exactly when the index selects it for tier 1, and every other one is
+    /// excluded with its reason. One file per way of being either.
+    #[test]
+    fn every_file_without_a_parser_is_counted_as_the_index_treats_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let late_nul = {
+            let mut body = vec![b'a'; (SNIFF_BYTES as usize) + 16];
+            body.push(0);
+            body
+        };
+        let tier1 = crate::index::chunk::MAX_TIER1_BYTES as usize;
+        /// `(name, content, reason)`: `None` for a tier-1 file.
+        type Case = (&'static str, Vec<u8>, Option<ExcludeReason>);
+        let files: Vec<Case> = vec![
+            ("run.sh", b"echo hi\n".to_vec(), None),
+            ("Makefile", b"all:\n".to_vec(), None),
+            ("empty.sh", Vec::new(), None),
+            ("exact.sh", vec![b'a'; tier1], None),
+            ("late.txt", late_nul, None),
+            (
+                "notes.xyz",
+                b"plain notes\n".to_vec(),
+                Some(ExcludeReason::Unsupported),
+            ),
+            (
+                "big.sh",
+                vec![b'a'; tier1 + 1],
+                Some(ExcludeReason::TooLarge),
+            ),
+            (
+                "huge.txt",
+                vec![b'a'; (MAX_FILE_BYTES as usize) + 1],
+                Some(ExcludeReason::TooLarge),
+            ),
+            (
+                "b.txt",
+                b"notes\0more notes\n".to_vec(),
+                Some(ExcludeReason::Binary),
+            ),
+            (
+                "latin1.properties",
+                b"name=caf\xe9\n".to_vec(),
+                Some(ExcludeReason::Binary),
+            ),
+            (
+                "img.png",
+                vec![0x89, 0x50, 0x00],
+                Some(ExcludeReason::Binary),
+            ),
+            (
+                "Cargo.lock",
+                b"lock\n".to_vec(),
+                Some(ExcludeReason::LockFile),
+            ),
+        ];
+        for (rel, body, _) in &files {
+            fs::write(root.join(rel), body).expect("write");
+        }
+        let scan = scan_repository(root).expect("scan");
+        let selection = crate::index::select::select_files(root).expect("select");
+        let selected: HashSet<&str> = selection
+            .tier1_candidates
+            .iter()
+            .map(|(rel, _)| rel.as_str())
+            .collect();
+        for (rel, _, expected) in &files {
+            let class = class_of(&scan.files, rel).expect("scanned");
+            match expected {
+                Some(reason) => assert_eq!(class, &FileClass::Excluded(*reason), "{rel}"),
+                None => assert!(
+                    matches!(class, FileClass::FilesOnly { .. }),
+                    "{rel}: {class:?}"
+                ),
+            }
+            assert_eq!(selected.contains(rel), expected.is_none(), "{rel}");
+        }
+    }
+
+    /// `ALL` lists every reason once, under its serde key.
+    #[test]
+    fn every_exclude_reason_is_listed_under_its_serde_key() {
+        let position = |reason: ExcludeReason| match reason {
+            ExcludeReason::Binary => 0,
+            ExcludeReason::LockFile => 1,
+            ExcludeReason::TooLarge => 2,
+            ExcludeReason::Unsupported => 3,
+        };
+        for (index, reason) in ExcludeReason::ALL.into_iter().enumerate() {
+            assert_eq!(position(reason), index, "{reason:?}");
+            assert_eq!(
+                serde_json::to_value(reason).expect("json"),
+                serde_json::Value::from(reason.key())
+            );
+        }
     }
 
     #[test]

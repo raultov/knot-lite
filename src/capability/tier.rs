@@ -375,14 +375,8 @@ fn summarize(
     let mut per_label: BTreeMap<String, usize> = BTreeMap::new();
     let mut only_keys: BTreeMap<String, usize> = BTreeMap::new();
     let mut only_files = 0usize;
-    let mut by_reason: BTreeMap<ExcludeReason, usize> = BTreeMap::new();
-    for reason in [
-        ExcludeReason::Binary,
-        ExcludeReason::LockFile,
-        ExcludeReason::TooLarge,
-    ] {
-        by_reason.insert(reason, 0);
-    }
+    let mut by_reason: BTreeMap<ExcludeReason, usize> =
+        ExcludeReason::ALL.map(|reason| (reason, 0)).into();
     let mut excluded_files = 0usize;
 
     for (_, class) in files {

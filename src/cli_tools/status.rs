@@ -10,7 +10,7 @@ use comfy_table::{Cell, CellAlignment, Color, ContentArrangement, Table};
 
 use crate::capability::languages::{LspLang, lsp_lang_for_label};
 use crate::capability::lsp_registry::{LspStatus, detect};
-use crate::capability::scan::scan_repository;
+use crate::capability::scan::{ExcludeReason, scan_repository};
 use crate::capability::tier::{Freshness, IndexDetails, LspView, build_report_with};
 use crate::config::{Config, OutputFormat};
 use crate::index::inventory::{collect_inventory, diff, read_inventory};
@@ -519,14 +519,13 @@ fn excluded_line(report: &serde_json::Value) -> String {
     let excluded = report.get("excluded").cloned().unwrap_or_default();
     let files = u64_at(&excluded, &["files"]).unwrap_or(0);
     let by_reason = excluded.get("by_reason").cloned().unwrap_or_default();
-    let counts = [
-        ("binary", u64_at(&by_reason, &["binary"]).unwrap_or(0)),
-        ("lock file", u64_at(&by_reason, &["lock_file"]).unwrap_or(0)),
-        ("too large", u64_at(&by_reason, &["too_large"]).unwrap_or(0)),
-    ];
-    let listing = counts
+    let listing = ExcludeReason::ALL
         .iter()
-        .map(|(name, n)| format!("{name} {n}"))
+        .map(|reason| {
+            let key = reason.key();
+            let n = u64_at(&by_reason, &[key]).unwrap_or(0);
+            format!("{} {n}", key.replace('_', " "))
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!("excluded (tier 0): {files} files — {listing} (gitignored files are not counted)")
@@ -1037,5 +1036,19 @@ mod tests {
         let table = format_status_output(&report, OutputFormat::Table);
         assert!(table.contains("language servers: off"), "{table}");
         assert!(table.contains("live budget 10 targets / 30 s"), "{table}");
+    }
+
+    #[test]
+    fn excluded_line_lists_every_reason() {
+        let report = serde_json::json!({
+            "excluded": {
+                "files": 5,
+                "by_reason": { "binary": 1, "lock_file": 1, "too_large": 2, "unsupported": 1 }
+            }
+        });
+        assert_eq!(
+            excluded_line(&report),
+            "excluded (tier 0): 5 files — binary 1, lock file 1, too large 2, unsupported 1 (gitignored files are not counted)"
+        );
     }
 }
