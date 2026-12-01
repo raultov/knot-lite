@@ -2472,6 +2472,72 @@ mod tests {
         );
     }
 
+    /// The note of an outdated pre-computed answer says what happened to the
+    /// language server, read from the attempt: it never says a server was
+    /// asked when none answered (#46).
+    #[test]
+    fn every_outdated_precomputed_answer_says_what_happened() {
+        let (tmp, mut index) = fixture_index();
+        with_precomputed_target(&mut index);
+        let util = tmp.path().join("src/util.rs");
+        let text = std::fs::read_to_string(&util).expect("read");
+        std::fs::write(&util, format!("{text}\n// edited\n")).expect("edit");
+
+        let answering = FakeServers::new(fixture_target_script(tmp.path())).pool();
+        let missing = FakeServers::missing().pool();
+        let defaults = default_settings();
+        let no_budget = LspSettings {
+            max_live_targets: 0,
+            ..default_settings()
+        };
+        let kept = "; callers added there are missing (run knot-lite index)";
+        let cases = [
+            (
+                "answered",
+                &defaults,
+                Some(&answering),
+                "lsp-live",
+                "; asked the language server".to_owned(),
+            ),
+            (
+                "off",
+                &defaults,
+                None,
+                "lsp-indexed",
+                format!(" and live language-server queries are off{kept}"),
+            ),
+            (
+                "budget",
+                &no_budget,
+                Some(&answering),
+                "lsp-indexed",
+                format!(" and the language server was not asked (budget){kept}"),
+            ),
+            (
+                "missing",
+                &defaults,
+                Some(&missing),
+                "lsp-indexed",
+                format!(" and the language server did not answer (no_server){kept}"),
+            ),
+        ];
+        let outdated = "pre-computed answer of target is outdated (a file that references it changed (src/util.rs))";
+        for (case, settings, pool, provenance, how) in cases {
+            let response = respond(&index, tmp.path(), settings, pool, "target");
+            assert_eq!(response.targets[0].provenance, provenance, "{case}");
+            let notes: Vec<&String> = response
+                .notes
+                .iter()
+                .filter(|note| note.contains("pre-computed answer of target"))
+                .collect();
+            assert_eq!(notes.len(), 1, "{case}: {:?}", response.notes);
+            assert!(
+                notes[0].ends_with(&format!("{outdated}{how}")),
+                "{case}: {notes:?}"
+            );
+        }
+    }
+
     #[test]
     fn deleted_precomputed_declaration_is_stale_target() {
         let (tmp, mut index) = fixture_index();
@@ -2498,6 +2564,14 @@ mod tests {
             assert!(response.notes.iter().any(|n| {
                 n.contains("changed since the last index and were answered from heuristic edges")
             }));
+            assert!(
+                !response
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("asked the language server")),
+                "no server was asked (#46): {:?}",
+                response.notes
+            );
         }
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }

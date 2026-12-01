@@ -303,6 +303,54 @@ impl Outdated {
     }
 }
 
+/// A pre-computed answer the edits since the index made outdated.
+#[derive(Debug, Clone)]
+struct OutdatedAnswer<'a> {
+    line: &'a LspTargetLine,
+    why: Outdated,
+}
+
+/// What became of the language server for a target whose pre-computed
+/// answer is outdated: the note says what happened, never what was planned
+/// (#46).
+enum LiveAttempt<'s> {
+    /// It answered: the live answer replaces the pre-computed one.
+    Answered,
+    /// It was not asked (`disabled`, `budget`, `deadline`, `no_position`, …).
+    NotAsked(&'s str),
+    /// It was asked and did not answer (`not_ready`, `failed`, …).
+    NoAnswer(&'s str),
+}
+
+/// The note of a target whose pre-computed answer is outdated.
+fn outdated_note(name: &str, why: &Outdated, attempt: &LiveAttempt<'_>) -> (&'static str, String) {
+    let outdated = format!(
+        "pre-computed answer of {name} is outdated ({})",
+        why.reason()
+    );
+    let kept = |how: String| {
+        (
+            "precomputed_outdated_fallback",
+            format!("{outdated}{how}; callers added there are missing (run knot-lite index)"),
+        )
+    };
+    match attempt {
+        LiveAttempt::Answered => (
+            "precomputed_outdated",
+            format!("{outdated}; asked the language server"),
+        ),
+        LiveAttempt::NotAsked("disabled") => {
+            kept(" and live language-server queries are off".to_owned())
+        }
+        LiveAttempt::NotAsked(status) => {
+            kept(format!(" and the language server was not asked ({status})"))
+        }
+        LiveAttempt::NoAnswer(status) => kept(format!(
+            " and the language server did not answer ({status})"
+        )),
+    }
+}
+
 /// P6-D8 freshness rule: a pre-computed answer is current iff (a) its own
 /// file is unchanged, (b) no pre-computed edge comes from a changed file,
 /// and (c) no changed file of its language contains the target's name as an
@@ -496,7 +544,8 @@ fn check_live_limits(used: usize, max: usize, deadline: Instant) -> Option<&'sta
 struct TargetLiveInfo<'a> {
     own: ContainerKey,
     reanchored: bool,
-    precomputed: Option<&'a LspTargetLine>,
+    /// Boxed: [`Plan::Live`] would outgrow the other variants.
+    precomputed: Option<Box<OutdatedAnswer<'a>>>,
 }
 
 /// The source chosen for one target.
@@ -534,7 +583,7 @@ struct ReanchorArgs<'r, 'a> {
     lang: LspLang,
     hint: usize,
     pool: &'a LspPool,
-    precomputed: Option<&'a LspTargetLine>,
+    precomputed: Option<OutdatedAnswer<'a>>,
 }
 
 /// Describes the targets of one `find_callers` call, sharing its live budget,
@@ -640,6 +689,8 @@ impl<'c, 'a> Describer<'c, 'a> {
         target_of(record, described)
     }
 
+    /// The target's pre-computed `ok` answer, when it has one, and why it is
+    /// outdated, when it is.
     fn check_precomputed(
         &mut self,
         record: &LoadedRecord,
@@ -655,56 +706,40 @@ impl<'c, 'a> Describer<'c, 'a> {
         };
         match indexed_is_current(self.ctx.index, self.ctx.edits, &mut self.files, record) {
             Ok(()) => (Some(line), None),
-            Err(reason) => {
-                self.diagnostics.push((
-                    "precomputed_outdated",
-                    format!(
-                        "pre-computed answer of {} is outdated ({}); asked the language server",
-                        record.line.name,
-                        reason.reason()
-                    ),
-                ));
-                (Some(line), Some(reason))
-            }
+            Err(reason) => (Some(line), Some(reason)),
         }
     }
 
     /// Choose the source for `record`, in the order of P3-D10.
     fn plan(&mut self, record: &LoadedRecord, position: usize, hint: usize) -> Plan<'a> {
-        let (precomputed, outdated_reason) = self.check_precomputed(record);
-        if let (Some(line), None) = (precomputed, &outdated_reason) {
-            return Plan::Indexed(line);
-        }
-        let fallback_plan = |this: &mut Self| {
-            if let Some(line) = precomputed {
-                let reason_str = outdated_reason
-                    .as_ref()
-                    .map(|r| r.reason())
-                    .unwrap_or_default();
-                this.diagnostics.push((
-                    "precomputed_outdated_fallback",
-                    format!(
-                        "pre-computed answer of {} is outdated ({}); callers added there are missing (run knot-lite index)",
-                        record.line.name,
-                        reason_str
-                    ),
+        let outdated = match self.check_precomputed(record) {
+            (Some(line), None) => return Plan::Indexed(line),
+            (Some(line), Some(why)) => Some(OutdatedAnswer { line, why }),
+            (None, _) => None,
+        };
+        // The outdated pre-computed answer is kept when the server is not asked.
+        let fallback_plan = |this: &mut Self, status: &str| match &outdated {
+            Some(answer) => {
+                this.diagnostics.push(outdated_note(
+                    &record.line.name,
+                    &answer.why,
+                    &LiveAttempt::NotAsked(status),
                 ));
-                Plan::IndexedOutdated(line)
-            } else {
-                Plan::Heuristic(None)
+                Plan::IndexedOutdated(answer.line)
             }
+            None => Plan::Heuristic(None),
         };
         let Some(lang) = lsp_lang_for_label(label_for(Path::new(&record.file))) else {
             return self
                 .stale_if_deleted(record, position)
-                .unwrap_or_else(|| fallback_plan(self));
+                .unwrap_or_else(|| fallback_plan(self, "no_server"));
         };
         if let Some(reason) = lsp_ineligible_fallback(record, self.ctx.lsp.pool) {
             if let Some(stale) = self.stale_if_deleted(record, position) {
                 return stale;
             }
-            return if precomputed.is_some() {
-                fallback_plan(self)
+            return if outdated.is_some() {
+                fallback_plan(self, reason)
             } else {
                 Fallback::status(reason)
             };
@@ -719,14 +754,14 @@ impl<'c, 'a> Describer<'c, 'a> {
                     lang,
                     hint,
                     pool,
-                    precomputed,
+                    precomputed: outdated.clone(),
                 });
-                if matches!(
-                    &reanchor_plan,
-                    Plan::Heuristic(Some(fb)) if fb.status != "stale_target"
-                ) && precomputed.is_some()
+                if let Plan::Heuristic(Some(fb)) = &reanchor_plan
+                    && fb.status != "stale_target"
+                    && outdated.is_some()
                 {
-                    return fallback_plan(self);
+                    let status = fb.status;
+                    return fallback_plan(self, status);
                 }
                 return reanchor_plan;
             }
@@ -736,8 +771,8 @@ impl<'c, 'a> Describer<'c, 'a> {
                 if let Some(stale) = self.stale_if_deleted(record, position) {
                     return stale;
                 }
-                return if precomputed.is_some() {
-                    fallback_plan(self)
+                return if outdated.is_some() {
+                    fallback_plan(self, "no_position")
                 } else {
                     Plan::Heuristic(Some(Fallback {
                         status: "no_position",
@@ -751,8 +786,8 @@ impl<'c, 'a> Describer<'c, 'a> {
             self.ctx.lsp.settings.max_live_targets,
             self.deadline,
         ) {
-            return if precomputed.is_some() {
-                fallback_plan(self)
+            return if outdated.is_some() {
+                fallback_plan(self, reason)
             } else {
                 Fallback::status(reason)
             };
@@ -765,7 +800,7 @@ impl<'c, 'a> Describer<'c, 'a> {
             TargetLiveInfo {
                 own,
                 reanchored: false,
-                precomputed,
+                precomputed: outdated.map(Box::new),
             },
         )
     }
@@ -865,7 +900,7 @@ impl<'c, 'a> Describer<'c, 'a> {
                     TargetLiveInfo {
                         own,
                         reanchored: true,
-                        precomputed,
+                        precomputed: precomputed.map(Box::new),
                     },
                 )
             }
@@ -930,25 +965,24 @@ impl<'c, 'a> Describer<'c, 'a> {
             };
             self.diagnostics.push(("sync", note));
         }
+        let name = &self.ctx.index.records[position].line.name;
         if outcome.status != LiveStatus::Ok {
             if let Some(detail) = &outcome.detail {
                 self.diagnostics
                     .push((outcome.status.as_str(), detail.clone()));
             }
-            if let Some(line) = target_info.precomputed {
+            if let Some(outdated) = target_info.precomputed {
                 let answer = indexed_answer(self.ctx.index, position);
                 let extra = heuristic.containers.difference(&answer.containers).count();
-                self.diagnostics.push((
-                    "precomputed_outdated_fallback",
-                    format!(
-                        "pre-computed answer of {} is outdated; callers added there are missing (run knot-lite index)",
-                        self.ctx.index.records[position].line.name
-                    ),
+                self.diagnostics.push(outdated_note(
+                    name,
+                    &outdated.why,
+                    &LiveAttempt::NoAnswer(outcome.status.as_str()),
                 ));
                 return Described {
                     answer,
                     provenance: PROVENANCE_INDEXED,
-                    lsp: Some(indexed_info(line, extra, true)),
+                    lsp: Some(indexed_info(outdated.line, extra, true)),
                 };
             }
             return Described {
@@ -956,6 +990,10 @@ impl<'c, 'a> Describer<'c, 'a> {
                 provenance: PROVENANCE_HEURISTIC,
                 lsp: Some(live_info(&outcome, 0, target_info.reanchored)),
             };
+        }
+        if let Some(outdated) = &target_info.precomputed {
+            self.diagnostics
+                .push(outdated_note(name, &outdated.why, &LiveAttempt::Answered));
         }
         let (lookup, note) = build_lookup(&mut self.fresh, self.ctx, &outcome.locations);
         if let Some(note) = note {
