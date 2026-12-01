@@ -55,6 +55,9 @@ knot-lite files -p 'src/**/*.rs'              # ... or the files matching a glob
 - `lsp-edges/<lang>/<rel>.jsonl` and `lsp-targets/<lang>.jsonl`: language-server answers pre-computed for widely used targets (see below).
 - `.gitignore` (default) or `.gitattributes` (`--commit`).
 
+`.knot-lite/` must be a real directory: `index` refuses to run (exit code 1, naming the link) when it, or anything
+under it, is a symbolic link, so it never writes or deletes through one.
+
 Index flags:
 - `--force`: ignore reusable vectors and re-embed everything.
 - `--commit`: track `.knot-lite/` in git (writes `.gitattributes`). Default is `--gitignore`.
@@ -68,7 +71,8 @@ Index flags:
 
 The policy describes what the index holds after the run, so each run applies it again. A language the policy
 selects keeps its pre-computed data (`reused`, and **no server is started**) when its files and the
-`--lsp-*` flags are the ones of the run that computed it; otherwise it is computed again. A language the policy
+`--lsp-*` flags (policy, min fan-in, max targets, budget, selection, probe min fan-in) are the ones of the run that
+computed it; otherwise it is computed again. A language the policy
 does **not** select loses its earlier data: a plain `knot-lite index` (`auto`) after `--lsp-precompute all`
 removes the Rust and TypeScript data, and `--lsp-precompute none` removes it all. With `KNOT_LITE_LSP=off` the same
 rules hold, except that nothing can be computed: a selected language whose files or flags changed is `skipped`
@@ -85,8 +89,11 @@ Every language row in `status` reports one of these tiers (Phase 0 §2):
 |---|---|---|
 | **3 — Full** | knot parser + language server found | entities + vectors; language-server graph (`lsp-live`, or `lsp-indexed` when pre-computed), heuristic fallback per target |
 | **2 — No LSP** | parser exists, language server missing | entities + vectors; **heuristic** graph |
-| **1 — Files only** | no parser (`.sh`, `Makefile`, `Dockerfile`, …, ≤ 256 KiB) | line-window chunks and file-level vectors |
-| **0 — Excluded** | binaries, huge files (> 500 KiB), lock files | nothing (gitignored files are never counted) |
+| **1 — Files only** | no parser, a tier-1 name (`.sh`, `Makefile`, `Dockerfile`, …), UTF-8 text ≤ 256 KiB | line-window chunks and file-level vectors |
+| **0 — Excluded** | binaries and text that is not UTF-8 (`binary`), huge files (> 500 KiB, or > 256 KiB with a tier-1 name; `too_large`), lock files (`lock_file`), other files without a parser (`unsupported`) | nothing (gitignored files are never counted) |
+
+`status` counts tiers 1 and 0 by the rule the index selects tier-1 files with, so `files_only` is exactly
+the files the index selects for chunking and `excluded.by_reason` says why each other file gets nothing.
 
 Symlinks that resolve outside the repository root are never followed: such files are not indexed, are never
 re-parsed or opened when they replace an indexed file, and `explore_file` does not outline them. The same holds
@@ -159,7 +166,9 @@ server was considered but did not answer, why (`not_ready`, `no_server`, `failed
   - *Freshness rule for pre-computed answers:* Pre-computed targets are served `lsp-indexed` only when their own file is unchanged,
     no pre-computed caller is in a changed file, and no changed file of that language mentions the target's name as an identifier.
     Otherwise, knot-lite asks the language server live and, if the live query fails, falls back to the pre-computed answer marked with
-    `lsp.outdated = true`.
+    `lsp.outdated = true`; so does it when the server is not asked (`--no-lsp`, `KNOT_LITE_LSP=off`, the live budget or deadline spent).
+    The note says what happened: `asked the language server` only when a live answer replaced the pre-computed one, otherwise why it
+    was kept (`live language-server queries are off`, `the language server was not asked (budget)`, `… did not answer (not_ready)`).
   - *Edit synchronization:* For language servers that need workspace change notifications (jdtls), knot-lite synchronizes changed files
     before each query via `workspace/didChangeWatchedFiles` (`SyncMode::Watched`, configured by `KNOT_LITE_LSP_SYNC`), ensuring the server's
     in-memory index stays fresh.
@@ -367,6 +376,7 @@ environment only. A switch with a value that is not a boolean keeps its default,
 ## Troubleshooting
 
 - **Incomplete index:** If an index run is interrupted, `status` reports `index: incomplete`. Run `knot-lite index` to complete it.
+- **Invalid index:** When the queries cannot read the manifest (not TOML, or a field they need is missing or of the wrong type), `status` reports `index: invalid` with the reason. Run `knot-lite index --force`.
 - **Model download:** First index run downloads ONNX model weights (~23 MB for `AllMiniLML6V2`). Reuse an existing cache by setting `KNOT_FASTEMBED_CACHE_DIR=~/.knot/repos/fastembed_cache`.
 - **Corrupt index / model switch:** Run `knot-lite index --force` to rebuild shards from scratch.
 - **A target answers `heuristic`:** read its `lsp.status` and the notes. `no_server` — the binary is missing (`status` lists it with an install hint) or the override is wrong; `failed` — the server exited (the note carries its message; for TypeScript, `typescript` must be installed in the project); `not_ready` — it is still starting, retry; `stale_target` — run `knot-lite index`. `knot-lite status --probe-lsp` starts each server once and tells you how long it took.
@@ -378,7 +388,7 @@ repository per instance. No line that calls for a reply goes unanswered, and the
 after each of them: a line that is not JSON gets the JSON-RPC parse error (`-32700`, `id: null`); a line
 longer than 16 MiB (it is not read) the invalid-request error (`-32600`, `id: null`); JSON that is not a
 JSON-RPC 2.0 request the server can read (a scalar, an object without `method`, another `jsonrpc`, a
-`params` that is a string or a number) gets `-32600` with the request's `id` when that is a string or an
+`params` that is a string or a number, an integer `id` above 2^63 − 1) gets `-32600` with the request's `id` when that is a string or an
 integer and `null` otherwise, or `-32602` when only the shape of `params` is wrong; a request of an MCP
 method (`tools/call`, `tools/list`, …) whose `params` object does not fit it (no `name`, `arguments` that
 are not an object, no `_meta`) gets `-32602` with the reason, while an unknown method gets `-32601`; a batch

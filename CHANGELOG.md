@@ -5,6 +5,19 @@ All notable changes to `knot-lite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Each fix goes into the one place its rule lives, with a test that enumerates its cases; `AGENTS.md`
+("Invariants") gained a row for four of them.
+
+### Fixed
+- **An MCP request whose integer `id` is above 2^63 − 1 gets `-32600`, not `-32602`** ([#43](https://github.com/raultov/knot-lite/issues/43)). The SDK cannot read such an id, and the transport counted the envelope as well-formed because it echoes any integer id, so a valid `tools/list` was answered "Invalid params" with the SDK's error about `RequestId`. An envelope is now well-formed only when the SDK reads its id; the id is still echoed.
+- **`status` reports a manifest the queries cannot read as `invalid`** ([#44](https://github.com/raultov/knot-lite/issues/44)). It read only `schema` and `knot_lite_version`, so a manifest without `source_fingerprint` was `present` while every query refused it. A v1 manifest is now `present` only when it parses as a whole, as the queries read it; otherwise `invalid` with the reason.
+- **`status` counts files-only and excluded files by the index's tier-1 rule** ([#45](https://github.com/raultov/knot-lite/issues/45)). A `.sh` between 256 and 500 KiB and a file with an unlisted extension were counted files-only and got nothing; a `.txt` with a NUL byte was counted binary and was chunked; a `.properties` that is not UTF-8 was counted files-only and skipped. One rule, `index::chunk::tier1_exclusion`, now decides for both: `files_only` is the files the index selects, and `excluded.by_reason` gains `unsupported` (no parser, a name outside the tier-1 list); `too_large` also covers a tier-1 name over 256 KiB, `binary` also text that is not UTF-8. Changed behaviour: a tier-1 file with a NUL byte in its first 8 KiB is no longer chunked.
+- **`find_callers` no longer says it asked a language server that was not asked** ([#46](https://github.com/raultov/knot-lite/issues/46)). With an outdated pre-computed answer, the note "asked the language server" was written before the source was chosen, so `--no-lsp`, `KNOT_LITE_LSP=off`, a spent live budget, a server that did not answer and a deleted declaration all carried it. It is now written once the attempt is known: "asked the language server" only when a live answer replaced the pre-computed one, otherwise why the outdated answer was kept ("live language-server queries are off", "the language server was not asked (budget)", "… did not answer (no_server)").
+- **Changing `--lsp-budget-secs` computes the pre-computed data again** ([#47](https://github.com/raultov/knot-lite/issues/47)). The budget was the one `--lsp-*` flag the reuse check did not compare, so a run with another budget reported the earlier data as `reused` (and a larger budget never got the targets a smaller one ran out of time for). The reuse key is now the whole `[lsp]` table a run writes, without its languages.
+- **`index` refuses to write through a symbolic link at or under `.knot-lite/`** ([#48](https://github.com/raultov/knot-lite/issues/48)). With `.knot-lite` (or `.knot-lite/lexicon`) a link to a directory outside the repository, `index` wrote its files there and deleted a `*.jsonl` it had not created as an orphan record. It now exits with an error naming the link, before writing anything, when the directory or anything under it (directory, file or dangling link) is a link.
+
 ## [0.7.11] - 2026-11-29
 
 ### Changed
