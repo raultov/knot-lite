@@ -6,7 +6,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
 use super::record_io::atomic_write;
@@ -206,6 +206,51 @@ pub fn is_reserved_rel(rel: &str) -> bool {
     rel.split('/').any(is_excluded_dir_name)
 }
 
+/// Refuse to write the index while `.knot-lite/` is, or holds, a symbolic
+/// link (#48): `index` creates, renames and prunes files in that tree, and
+/// through a link it would write or delete files outside the index (outside
+/// the repository, for a link that leads there). Called before the first
+/// write of a run; the error names the link.
+pub fn ensure_no_links(layout: &IndexLayout) -> anyhow::Result<()> {
+    let link = first_link(&layout.dir)
+        .with_context(|| format!("checking {} for symbolic links", layout.dir.display()))?;
+    match link {
+        Some(link) => bail!(
+            "{} is a symbolic link: knot-lite writes its index only into a real {INDEX_DIR}/ directory, never through a link; remove the link and run `knot-lite index` again",
+            link.strip_prefix(&layout.root).unwrap_or(&link).display()
+        ),
+        None => Ok(()),
+    }
+}
+
+/// The first symbolic link at or under `dir` (`dir` itself included), never
+/// following one. A missing `dir` has none.
+fn first_link(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(Some(dir.to_path_buf())),
+        Ok(meta) if meta.is_dir() => first_link_under(dir),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn first_link_under(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Ok(Some(entry.path()));
+        }
+        if kind.is_dir()
+            && let Some(link) = first_link_under(&entry.path())?
+        {
+            return Ok(Some(link));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether the index is tracked by git (P2-D8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -328,6 +373,50 @@ mod tests {
         }
         for allowed in ["targets/x", "src/dist.rs", "src/lib.rs", ".github/ci.yml"] {
             assert!(!is_reserved_rel(allowed), "{allowed}");
+        }
+    }
+
+    /// Every way a link can sit at or under `.knot-lite/` is refused, naming
+    /// it: the directory itself, a subdirectory at any depth, a file (a
+    /// `.tmp` the writer would write through), a dangling link, a link that
+    /// stays inside the repository (#48).
+    #[cfg(unix)]
+    #[test]
+    fn ensure_no_links_refuses_every_link_in_the_index_tree() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().expect("outside");
+        let cases: [(&str, &Path); 6] = [
+            (".knot-lite", outside.path()),
+            (".knot-lite/lexicon", outside.path()),
+            (".knot-lite/shards/src/deep", outside.path()),
+            (".knot-lite/manifest.toml.tmp", Path::new("/etc/hostname")),
+            (
+                ".knot-lite/shards/gone.rs.jsonl",
+                Path::new("/nonexistent/x"),
+            ),
+            (".knot-lite/edges", Path::new("../src")),
+        ];
+        for (rel, target) in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let layout = IndexLayout::for_repo(tmp.path());
+            assert!(ensure_no_links(&layout).is_ok(), "no .knot-lite yet");
+            std::fs::create_dir_all(layout.shards.join("src")).expect("mkdir");
+            std::fs::create_dir_all(tmp.path().join("src")).expect("mkdir src");
+            std::fs::write(&layout.manifest, "x").expect("manifest");
+            assert!(ensure_no_links(&layout).is_ok(), "a real tree");
+            let link = tmp.path().join(rel);
+            if link.is_dir() {
+                std::fs::remove_dir_all(&link).expect("rm");
+            }
+            std::fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+            symlink(target, &link).expect("symlink");
+            let error = ensure_no_links(&layout).expect_err(rel);
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("{rel} is a symbolic link")),
+                "{rel}: {error}"
+            );
         }
     }
 

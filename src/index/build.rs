@@ -21,7 +21,9 @@ use super::chunk::{chunk_file, tier1_files};
 use super::edges::EdgeLine;
 use super::encode::{encode_i8pv, normalize};
 use super::inventory::{Inventory, collect_inventory, fingerprint, write_inventory};
-use super::layout::{CommitMode, INDEX_DIR, IndexLayout, MANIFEST_SCHEMA_V1, apply_commit_mode};
+use super::layout::{
+    CommitMode, INDEX_DIR, IndexLayout, MANIFEST_SCHEMA_V1, apply_commit_mode, ensure_no_links,
+};
 use super::manifest::{
     IndexCounts, IndexTimings, KNOT_VERSION, LEXICON_FORMAT_V1, LexiconManifest, LspManifest,
     Manifest, now_rfc3339, read_manifest, write_manifest_atomic,
@@ -527,6 +529,7 @@ fn assemble_report(
 /// manifest aside (commit-mode file first, P2-D13).
 fn prepare_dir(cfg: &Config, opts: &BuildOptions) -> anyhow::Result<RunDir> {
     let layout = IndexLayout::for_repo(&cfg.repo_path);
+    ensure_no_links(&layout)?;
     std::fs::create_dir_all(&layout.dir)
         .with_context(|| format!("creating {}", layout.dir.display()))?;
     let mut warnings = Vec::new();
@@ -1671,6 +1674,41 @@ mod tests {
         let (done, total) = *embedded.last().expect("at least one embed step");
         assert_eq!(done, total);
         assert!(embedded.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    /// `index` refuses to run through a symbolic link at or under
+    /// `.knot-lite/`, with or without `--force`, and neither writes nor
+    /// deletes anything where the link leads (#48).
+    #[cfg(unix)]
+    #[test]
+    fn build_refuses_links_in_the_index_dir_and_touches_nothing_outside() {
+        for link_rel in [".knot-lite", ".knot-lite/lexicon", ".knot-lite/shards/src"] {
+            let (tmp, cfg) = fixture();
+            if link_rel != INDEX_DIR {
+                run(&cfg);
+            }
+            let outside = tempfile::tempdir().expect("outside");
+            std::fs::create_dir_all(outside.path().join("src")).expect("mkdir");
+            std::fs::write(outside.path().join("src/ghost.rs.jsonl"), "{\"x\":1}\n")
+                .expect("ghost");
+            let link = tmp.path().join(link_rel);
+            if link.exists() {
+                std::fs::remove_dir_all(&link).expect("rm");
+            }
+            std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
+            let before = snapshot(outside.path());
+            for force in [false, true] {
+                let mut fake = FakeEmbedder::new(DIM);
+                let options = BuildOptions { force, ..opts() };
+                let error =
+                    build_index(&cfg, &mut fake, &options, None, &mut |_| {}).expect_err(link_rel);
+                assert!(
+                    format!("{error:#}").contains(&format!("{link_rel} is a symbolic link")),
+                    "{error:#}"
+                );
+            }
+            assert_eq!(snapshot(outside.path()), before, "{link_rel}");
+        }
     }
 
     #[test]
