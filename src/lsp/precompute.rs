@@ -236,6 +236,33 @@ fn with_removal_note(
     Some(entry)
 }
 
+/// The `[lsp]` table a run with `opts` writes, before its languages: every
+/// `--lsp-*` flag of the run, the reuse key of [`reusable`].
+fn manifest_head(opts: &PrecomputeOptions) -> LspManifest {
+    LspManifest {
+        format: LSP_FORMAT_V2,
+        policy: opts.policy.as_str().to_owned(),
+        selection: opts.selection.as_str().to_owned(),
+        probe_min_fanin: opts.probe_min_fanin,
+        min_fanin: opts.min_fanin,
+        max_targets: opts.max_targets,
+        budget_secs: opts.budget.as_secs(),
+        languages: BTreeMap::new(),
+    }
+}
+
+/// Whether the run that wrote `prev` had the flags of `opts`: its `[lsp]`
+/// table without its languages is the one this run writes, so a flag added
+/// to the table is part of the comparison (#47: the budget was not).
+fn same_flags(prev: &LspManifest, opts: &PrecomputeOptions) -> bool {
+    let head = manifest_head(opts);
+    LspManifest {
+        format: head.format,
+        languages: BTreeMap::new(),
+        ..prev.clone()
+    } == head
+}
+
 /// The earlier manifest of a language when its data still fits this run
 /// (P3-D9: same flags, complete, same files), or why it does not.
 fn reusable(
@@ -250,12 +277,7 @@ fn reusable(
     if !matches!(prev_lang.status.as_str(), "computed" | "reused") {
         return Err(INCOMPLETE);
     }
-    let same_flags = prev.policy == opts.policy.as_str()
-        && prev.min_fanin == opts.min_fanin
-        && prev.max_targets == opts.max_targets
-        && prev.selection == opts.selection.as_str()
-        && prev.probe_min_fanin == opts.probe_min_fanin;
-    if !same_flags {
+    if !same_flags(prev, opts) {
         return Err("the pre-computation flags changed");
     }
     if prev_lang.files_fingerprint != fp {
@@ -347,14 +369,8 @@ pub fn run(
     }
 
     Ok(LspManifest {
-        format: LSP_FORMAT_V2,
-        policy: opts.policy.as_str().to_owned(),
-        selection: opts.selection.as_str().to_owned(),
-        probe_min_fanin: opts.probe_min_fanin,
-        min_fanin: opts.min_fanin,
-        max_targets: opts.max_targets,
-        budget_secs: opts.budget.as_secs(),
         languages: lang_manifests,
+        ..manifest_head(opts)
     })
 }
 
@@ -1350,15 +1366,65 @@ mod tests {
         assert_eq!(started, 1);
     }
 
+    /// Every `--lsp-*` flag of a language the policy still selects is part of
+    /// the reuse key: changing any one computes the language again (#47: the
+    /// budget did not). The policy is in the key too; changing it here would
+    /// deselect Rust.
     #[test]
-    fn parameter_change_recomputes() {
-        let rig = Rig::new();
-        let (first, _) = rig.run_standard(&all(2), None);
-
-        let (second, started) = rig.run_standard(&all(3), Some(&first));
-        assert_eq!(second.languages["rust"].status, "computed");
-        assert_eq!(second.min_fanin, 3);
-        assert_eq!(started, 1);
+    fn every_flag_change_recomputes() {
+        let base = all(2);
+        let changed = [
+            (
+                "min_fanin",
+                PrecomputeOptions {
+                    min_fanin: 3,
+                    ..base.clone()
+                },
+            ),
+            (
+                "max_targets",
+                PrecomputeOptions {
+                    max_targets: 11,
+                    ..base.clone()
+                },
+            ),
+            (
+                "budget",
+                PrecomputeOptions {
+                    budget: Duration::from_secs(300),
+                    ..base.clone()
+                },
+            ),
+            (
+                "selection",
+                PrecomputeOptions {
+                    selection: Selection::LspRefs,
+                    ..base.clone()
+                },
+            ),
+            (
+                "probe_min_fanin",
+                PrecomputeOptions {
+                    probe_min_fanin: 4,
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (flag, opts) in changed {
+            let rig = Rig::new();
+            let (first, _) = rig.run_standard(&base, None);
+            let (second, started) = rig.run_standard(&opts, Some(&first));
+            assert_eq!(second.languages["rust"].status, "computed", "{flag}");
+            assert_eq!(started, 1, "{flag}");
+            assert_eq!(
+                LspManifest {
+                    languages: BTreeMap::new(),
+                    ..second
+                },
+                manifest_head(&opts),
+                "{flag}"
+            );
+        }
     }
 
     #[test]
