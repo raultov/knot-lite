@@ -232,6 +232,7 @@ if mcp_wait 40 20 && mcp_wait 41 20; then
   assert_jq J31 "an unknown tool is an error" "$E2E_MCP_DIR/41.json" '.result.isError == true and (.result.content[0].text | contains("Unknown tool: nope"))'
 else fail J31 "no answer to the error probes"; fi
 if mcp_stop 20; then pass J33 "the MCP server exits by itself after EOF"; else fail J33 "the MCP server had to be killed"; fi
+if [ "$E2E_MCP_RC" = 0 ]; then pass J33 "the MCP server exits 0"; else fail J33 "the MCP server exits $E2E_MCP_RC" "stderr: $E2E_MCP_DIR/err.log"; fi
 if jq -e . "$E2E_MCP_DIR/out.jsonl" >/dev/null 2>&1; then pass J33 "every stdout line is valid JSON"; else fail J33 "stdout holds a non-JSON line" "file: $E2E_MCP_DIR/out.jsonl"; fi
 
 # ---- J34-J35 containment and hygiene ---------------------------------------------------------------

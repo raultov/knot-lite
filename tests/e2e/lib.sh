@@ -201,16 +201,16 @@ mcp_wait_live() {
   done
   return 1
 }
-# mcp_stop [timeout s] → 0 exited by itself after EOF; 1 had to be killed.
+# mcp_stop [timeout s] → 0 exited by itself after EOF (its exit code in E2E_MCP_RC); 1 had to be killed.
 mcp_stop() {
   exec 9>&-
   local limit=$(( ${1:-20} * 5 )) n=0
   while kill -0 "$E2E_MCP_PID" 2>/dev/null && [ "$n" -lt "$limit" ]; do sleep 0.2; n=$((n + 1)); done
   if kill -0 "$E2E_MCP_PID" 2>/dev/null; then
     kill -TERM "$E2E_MCP_PID" 2>/dev/null; sleep 2; kill -KILL "$E2E_MCP_PID" 2>/dev/null
-    wait "$E2E_MCP_PID" 2>/dev/null; return 1
+    wait "$E2E_MCP_PID" 2>/dev/null; E2E_MCP_RC=killed; return 1
   fi
-  wait "$E2E_MCP_PID" 2>/dev/null || true; return 0
+  E2E_MCP_RC=0; wait "$E2E_MCP_PID" 2>/dev/null || E2E_MCP_RC=$?; return 0
 }
 
 # ---- hygiene ----

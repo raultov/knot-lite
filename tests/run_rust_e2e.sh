@@ -255,7 +255,23 @@ if mcp_wait 40 20 && mcp_wait 41 20; then
   assert_jq R31 "an unknown tool is an error" "$E2E_MCP_DIR/41.json" '.result.isError == true and (.result.content[0].text | contains("Unknown tool: nope"))'
 else fail R31 "no answer to the error probes"; fi
 if mcp_stop 20; then pass R33 "the MCP server exits by itself after EOF"; else fail R33 "the MCP server had to be killed"; fi
+if [ "$E2E_MCP_RC" = 0 ]; then pass R33 "the MCP server exits 0"; else fail R33 "the MCP server exits $E2E_MCP_RC" "stderr: $E2E_MCP_DIR/err.log"; fi
 if jq -e . "$E2E_MCP_DIR/out.jsonl" >/dev/null 2>&1; then pass R33 "every stdout line is valid JSON"; else fail R33 "stdout holds a non-JSON line" "file: $E2E_MCP_DIR/out.jsonl"; fi
+
+# ---- R51 exit status with ort trace logging (#49) --------------------------------------------------
+# ort releases ONNX Runtime from an exit hook that logs at ort::lifetime trace once thread-local storage
+# is gone; every process that loaded the model must still exit 0. "NEW Session" proves it was loaded.
+TRACE_LOG=RUST_LOG=ort::lifetime=trace
+rc="$(cli R51a "$TRACE_LOG" -- index --force --lsp-precompute none -o json)"; assert_rc R51a "index with ort trace logging exits 0" 0 "$rc"
+text_in R51a "index loaded the model" "$(E R51a)" 'NEW Session'
+rc="$(cli R51b "$TRACE_LOG" -- search "sum of the areas of every shape" -o json)"; assert_rc R51b "search with ort trace logging exits 0" 0 "$rc"
+text_in R51b "search loaded the model" "$(E R51b)" 'NEW Session'
+mcp_start "$R" "$TRACE_LOG" KNOT_LITE_LSP=off
+mcp_call 1 search_hybrid_context '{"query":"sum of the areas of every shape","max_results":5}'
+if mcp_wait 1 30; then pass R51c "search_hybrid_context answered"; else fail R51c "no answer to search_hybrid_context"; fi
+if mcp_stop 20 && [ "$E2E_MCP_RC" = 0 ]; then pass R51c "the MCP server exits 0 after EOF"
+else fail R51c "the MCP server exits ${E2E_MCP_RC}" "stderr: $E2E_MCP_DIR/err.log"; fi
+text_in R51c "the server loaded the model" "$E2E_MCP_DIR/err.log" 'NEW Session'
 
 # ---- R34-R35 containment and hygiene ---------------------------------------------------------------
 if [ ! -e "$R/target" ]; then pass R34 "no target/ in the repository"; else fail R34 "rust-analyzer wrote target/ into the repository" "$R/target"; fi
