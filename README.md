@@ -371,7 +371,7 @@ environment only. A switch with a value that is not a boolean keeps its default,
 | `KNOT_LITE_LSP_TS` | override for `typescript-language-server` |
 | `KNOT_LITE_LSP_JAVA` | override for `jdtls` |
 | `KNOT_LITE_DRY_RUN` | MCP only: `on` answers protocol requests without a repository (default `off`; also `true`/`false`, `yes`/`no`, `1`/`0`) |
-| `RUST_LOG` | log level (CLI defaults to `error`, MCP to `info`; logs go to stderr) |
+| `RUST_LOG` | log level (CLI defaults to `error`, MCP to `info`; logs go to stderr). Logging stops when the command (or the server) is done, so an exit hook that logs at teardown (ort's `ort::lifetime` trace) prints nothing and the exit code is unaffected at every level |
 
 ## Troubleshooting
 
