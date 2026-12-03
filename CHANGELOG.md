@@ -5,7 +5,7 @@ All notable changes to `knot-lite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.13] - 2026-12-03
 
 ### Fixed
 - **A process that loaded the embedding model no longer aborts at exit with ort trace logging on** ([#49](https://github.com/raultov/knot-lite/issues/49)). With `RUST_LOG=trace` (or `ort::lifetime=trace`), `index`, `search` and `knot-lite-mcp` after a search finished their work and then died with exit 134 and a core dump: ort releases ONNX Runtime from a `.fini_array` exit hook that logs a trace event after the main thread's thread-local storage is gone, and the log formatter panicked there. Each binary now holds a guard from `utils::init_logging` for the whole of `main`; dropping it turns logging off, so nothing is formatted during teardown. The teardown-time trace lines (`-DROP Environment`) are no longer printed.
