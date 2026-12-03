@@ -30,7 +30,8 @@ struct McpCli {
 #[tokio::main]
 async fn main() -> SdkResult<()> {
     let env = EnvLayers::load();
-    utils::init_logging(utils::MCP_LOG_LEVEL, env.get(LOG_ENV).as_deref()).expect("logging");
+    let _logging =
+        utils::init_logging(utils::MCP_LOG_LEVEL, env.get(LOG_ENV).as_deref()).expect("logging");
     let cli = McpCli::parse();
     let (dry_run, warning) = resolve_dry_run(cli.dry_run, &|key| env.get(key));
     if let Some(warning) = warning {

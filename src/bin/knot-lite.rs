@@ -10,7 +10,7 @@ use knot_lite::utils;
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let log = EnvLayers::load().get(LOG_ENV);
-    utils::init_logging(utils::CLI_LOG_LEVEL, log.as_deref()).ok();
+    let _logging = utils::init_logging(utils::CLI_LOG_LEVEL, log.as_deref()).ok();
     let cli = Cli::parse();
     match run_cli(cli) {
         Ok(out) => {

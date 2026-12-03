@@ -4,7 +4,11 @@
 //! stdio stream and must never be polluted (P1-D13 makes this a hard gate).
 
 use anyhow::Result;
-use tracing_subscriber::EnvFilter;
+use tracing::Subscriber;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::{EnvFilter, Registry, reload};
 
 /// Default log level for the CLI binary.
 pub const CLI_LOG_LEVEL: &str = "error";
@@ -12,17 +16,52 @@ pub const CLI_LOG_LEVEL: &str = "error";
 /// Default log level for the MCP server binary.
 pub const MCP_LOG_LEVEL: &str = "info";
 
+/// Logging stays on while this guard lives and is turned off when it is
+/// dropped. A binary holds it for the whole of `main`: the exit hooks of a
+/// dependency (ort releases ONNX Runtime from `.fini_array`) log after the
+/// main thread's thread-local storage is gone, where formatting an event
+/// panics and aborts the process.
+#[must_use = "logging is turned off as soon as the guard is dropped"]
+pub struct LogGuard {
+    filter: reload::Handle<EnvFilter, Registry>,
+}
+
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        // Fails only when the subscriber is gone, and then nothing logs anyway.
+        self.filter.reload(EnvFilter::new("off")).ok();
+    }
+}
+
 /// Initialise `tracing` with the `configured` filter (the value of `RUST_LOG`
 /// from the process environment or the knot-lite `.env`; `default_level` when
-/// it is unset or invalid), writing to stderr without ANSI colours.
-pub fn init_logging(default_level: &str, configured: Option<&str>) -> Result<()> {
-    let filter = log_filter(default_level, configured);
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
+/// it is unset or invalid), writing to stderr without ANSI colours, until the
+/// returned guard is dropped.
+pub fn init_logging(default_level: &str, configured: Option<&str>) -> Result<LogGuard> {
+    let (subscriber, guard) = log_subscriber(default_level, configured, std::io::stderr);
+    subscriber
         .try_init()
-        .map_err(|e| anyhow::anyhow!("failed to initialize logging: {e}"))
+        .map_err(|e| anyhow::anyhow!("failed to initialize logging: {e}"))?;
+    Ok(guard)
+}
+
+/// The subscriber `init_logging` installs, writing to `writer`, and the guard
+/// that turns it off.
+fn log_subscriber<W>(
+    default_level: &str,
+    configured: Option<&str>,
+    writer: W,
+) -> (impl Subscriber + Send + Sync + 'static, LogGuard)
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
+    let (filter, handle) = reload::Layer::new(log_filter(default_level, configured));
+    let subscriber = Registry::default().with(filter).with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer)
+            .with_ansi(false),
+    );
+    (subscriber, LogGuard { filter: handle })
 }
 
 /// The filter `configured` describes, or the one of `default_level` when it
@@ -59,6 +98,45 @@ mod tests {
         assert_eq!(shown("error", Some("debug")), "debug");
         assert_eq!(shown("info", Some("knot_lite=trace")), "knot_lite=trace");
         assert_eq!(shown("info", Some("knot_lite=loud")), "info");
+    }
+
+    /// A writer into a shared buffer, to read what the subscriber wrote.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("buffer")).into_owned()
+        }
+    }
+
+    #[test]
+    fn dropping_the_guard_turns_logging_off_at_every_level() {
+        let out = Captured::default();
+        let writer = out.clone();
+        let (subscriber, guard) = log_subscriber("error", Some("trace"), move || writer.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "ort::lifetime", "before at trace");
+            tracing::error!("before at error");
+            drop(guard);
+            tracing::trace!(target: "ort::lifetime", "after at trace");
+            tracing::error!("after at error");
+        });
+        let text = out.text();
+        assert!(text.contains("before at trace"), "{text}");
+        assert!(text.contains("before at error"), "{text}");
+        assert!(!text.contains("after"), "{text}");
     }
 
     #[test]
