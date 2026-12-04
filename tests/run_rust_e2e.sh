@@ -23,6 +23,18 @@ text_in R01a "knot-lite --version prints $E2E_VERSION" "$(J R01a)" "$E2E_VERSION
 "$KLM" --version > "$E2E_RUN/cli/R01b.json" 2>&1 || true
 text_in R01b "knot-lite-mcp --version prints $E2E_VERSION" "$(J R01b)" "$E2E_VERSION_RE"
 
+# ---- R52 a config .env that is a directory or a FIFO (#51) ---------------------------------------
+for kind in directory fifo; do
+  cfg="$E2E_RUN/env-$kind"; mkdir -p "$cfg"
+  if [ "$kind" = directory ]; then mkdir "$cfg/.env"; else mkfifo "$cfg/.env"; fi
+  for bin in "$KL" "$KLM"; do
+    name="$(basename "$bin")"
+    rc="$(rc_within 10 "$E2E_RUN/cli/R52-$kind-$name.out" KNOT_LITE_CONFIG_DIR="$cfg" -- "$bin" --version)"
+    if [ "$rc" = 0 ]; then pass R52 "$name --version with a $kind .env exits 0"
+    else fail R52 "$name --version with a $kind .env: $rc" "file: $E2E_RUN/cli/R52-$kind-$name.out"; fi
+  done
+done
+
 # ---- R02-R03 before the index -------------------------------------------------------------------
 rc="$(cli R02 -- status -o json)"; assert_rc R02 "status before the index exits 0" 0 "$rc"
 assert_jq R02 "index state is absent" "$(J R02)" '.index.state == "absent"'

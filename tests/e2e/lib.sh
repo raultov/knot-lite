@@ -98,6 +98,17 @@ run_cli() {
   printf '%s\n' "$rc" > "$E2E_RUN/cli/$id.rc"; printf '%s\n' "$rc"
 }
 
+# rc_within <secs> <out file> [ENV=VAL ...] -- <command...>: runs the command with stdout and stderr in the file; prints
+# its exit code, or "hung" after killing it when it is still running after <secs> (no `timeout` on macOS).
+rc_within() {
+  local limit=$(( $1 * 10 )) out="$2" n=0 rc=0 pid; shift 2; local envs=()
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done; shift
+  env ${envs[@]+"${envs[@]}"} "$@" > "$out" 2>&1 < /dev/null & pid=$!
+  while kill -0 "$pid" 2>/dev/null && [ "$n" -lt "$limit" ]; do sleep 0.1; n=$((n + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; printf 'hung\n'; return 0; fi
+  wait "$pid" || rc=$?; printf '%s\n' "$rc"
+}
+
 # ---- shortcuts for the language suites (not in Appendix C; they only remove copy-paste) ----
 # use_repo <dir>: the work copy the shortcuts below operate on.
 use_repo() { E2E_REPO="$1"; }
