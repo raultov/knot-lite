@@ -5,6 +5,19 @@ All notable changes to `knot-lite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Each fix goes into the one place its rule lives, with a test that enumerates its cases; `AGENTS.md`
+("Invariants") gained a row for each of the three rules.
+
+### Fixed
+- **The CLI no longer panics when the reader of its output has gone away** ([#50](https://github.com/raultov/knot-lite/issues/50)). The answer was written with `print!`, which panics on a broken pipe (exit 101), e.g. `knot-lite status | head -1` once `head` has exited; an error message, the `index` progress lines and the "server ready" lines on a closed stderr panicked the same way. The answer and the error now go through `cli_tools::deliver`: a reader that has gone away ends the command quietly with its own exit code, any other failure to write the answer (a full disk) exits 1 with a message. Every other stderr line goes through `utils::stderr_line`, which drops what a closed stderr cannot take; a test keeps printing macros out of production code.
+- **A config `.env` that is a directory or a FIFO no longer hangs every command at startup** ([#51](https://github.com/raultov/knot-lite/issues/51)). `read_dotenv` opened the path without checking it: a FIFO blocked the open for ever, and a directory failed every read while the loop kept asking for the next line, spinning a CPU core. Both binaries read the `.env` before parsing arguments, so even `--version` never answered. Only a regular file (or a link to one) is opened now, and a read error ends the read with an empty layer; a line that is not UTF-8 is still skipped like a malformed one.
+- **`explore_file` gives the stale note for every changed indexed file, whatever its language** ([#52](https://github.com/raultov/knot-lite/issues/52), [#53](https://github.com/raultov/knot-lite/issues/53)). The note was added only for languages with a language server, and a removed file of another language did not count as changed, so an edited or deleted Python file, or a Python or Markdown file swapped for a link outside the repository, was described from the index as current while `find_callers` already said `stale_target`. The two tools now share one rule, `EditedFiles::is_indexed_file_changed`: edited, removed, not a regular file or swapped for a link the index would not read is changed for any indexed file. `explore_file` outlines such a file from its server when it has one and otherwise gives the indexed outline the stale note.
+
+### Tests
+- E2E rows `R52` start both binaries with a directory and a FIFO as the config `.env` and check that `--version` exits 0 within 10 s (`rc_within` in `tests/e2e/lib.sh` runs a command with a deadline, macOS included).
+
 ## [0.7.13] - 2026-12-03
 
 ### Fixed

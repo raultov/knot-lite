@@ -34,6 +34,10 @@ knot-lite files -p src/                       # list indexed files
 knot-lite files -p 'src/**/*.rs'              # ... or the files matching a glob
 ```
 
+A command whose stdout reader goes away (`knot-lite files | head -1`) ends quietly with its own exit code; any
+other failure to write the answer exits 1 with a message on stderr. A stderr nobody reads drops the message
+(progress, errors) and keeps the exit code. No command panics on a closed pipe.
+
 ## Tools & Capabilities (0.6.0)
 
 | Tool | Capability | Provenance |
@@ -41,7 +45,7 @@ knot-lite files -p 'src/**/*.rs'              # ... or the files matching a glob
 | `status` | Capability matrix (tiers 3/2/1/0 per language) + index details, counts, model, freshness; language-server state (running, version, memory, sync mode, pre-computed or not) | — |
 | `search_hybrid_context` | Cosine top-k over entities and tier-1 line-window chunks (default), or opt-in hybrid ranking with `KNOT_LITE_SEARCH=hybrid`: recall pool + BM25 keyword channel, knot's kind-aware re-rank, reciprocal-rank fusion | `vector` / `hybrid` |
 | `find_callers` | knot's target tiers (exact FQN → FQN suffix → exact name → signature prefix → name prefix / fuzzy substring), container-level callers grouped by relationship; targets in changed files re-anchored live (`lsp.reanchored = true`) and attributed through fresh overlay containers (`indexed: false` for new containers); per-target source | `lsp-live` / `lsp-indexed` / `heuristic` |
-| `explore_file` | File entities grouped by family, with distinct-caller counts per entity and markup summaries; counts on changed files attributed through fresh overlay containers; a changed or unindexed file of a language-server language is described by the server's outline, with the lines of a fresh parse (the declaration line, as in the index and `find_callers`; never a doc comment above it) | `lsp-live` / `lsp-indexed` / `heuristic` per entity |
+| `explore_file` | File entities grouped by family, with distinct-caller counts per entity and markup summaries; counts on changed files attributed through fresh overlay containers; a changed or unindexed file of a language-server language is described by the server's outline, with the lines of a fresh parse (the declaration line, as in the index and `find_callers`; never a doc comment above it); any other changed file (edited, removed, or swapped for a link the index would not read; Python, Markdown, tier 1 alike) keeps its indexed outline with the stale note, by the rule `find_callers` uses for `stale_target` | `lsp-live` / `lsp-indexed` / `heuristic` per entity |
 | `list_files` | Indexed files with entity and chunk counts, prefix or glob filter | — |
 
 ## Indexing (`knot-lite index`)
@@ -349,6 +353,8 @@ process environment does not hide the `.env` value, and `--repo-path ''` falls b
 `KNOT_LITE_REPO_PATH`, as `--repo-name ''` and `--embed-model ''` do to theirs). The one exception is
 `KNOT_LITE_CONFIG_DIR`: it says where the `.env` file is, so it is read from the process
 environment only. A switch with a value that is not a boolean keeps its default, with a warning.
+Only a regular `.env` file (or a link to one) is read: a directory, a FIFO or a file that cannot be read
+counts as no `.env` (empty layer), and a line that is not UTF-8 is skipped like a malformed one.
 
 | Variable | Meaning |
 |---|---|
