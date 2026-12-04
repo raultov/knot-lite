@@ -112,19 +112,18 @@ pub fn format_index_output(value: &Value, format: OutputFormat) -> String {
 }
 
 fn report_progress(event: &ProgressEvent) {
-    match event {
-        ProgressEvent::Stage { name } => eprintln!("index: {name}…"),
-        ProgressEvent::Embedded { done, total } => {
-            eprintln!("index: embed {done}/{total}");
-        }
+    let line = match event {
+        ProgressEvent::Stage { name } => format!("index: {name}…"),
+        ProgressEvent::Embedded { done, total } => format!("index: embed {done}/{total}"),
         ProgressEvent::LspTargets { lang, done, total } => {
-            eprintln!("index: lsp [{}] {done}/{total}", lang.dir_name());
+            format!("index: lsp [{}] {done}/{total}", lang.dir_name())
         }
         ProgressEvent::Done { total_ms } => {
             let secs = (*total_ms as f64) / 1000.0;
-            eprintln!("index: done in {secs:.1} s");
+            format!("index: done in {secs:.1} s")
         }
-    }
+    };
+    crate::utils::stderr_line(line);
 }
 
 /// `computed — 198/200 targets, 15234 edges` for one pre-computed language.

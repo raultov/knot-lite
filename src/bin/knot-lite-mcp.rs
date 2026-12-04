@@ -41,7 +41,7 @@ async fn main() -> SdkResult<()> {
         KnotLiteMcpHandler::new_dry_run()
     } else {
         let cfg = Config::load_mcp(&cli.common, false).unwrap_or_else(|e| {
-            eprintln!("knot-lite-mcp: {e:#}");
+            utils::stderr_line(format_args!("knot-lite-mcp: {e:#}"));
             std::process::exit(1);
         });
         tracing::info!(
@@ -59,7 +59,7 @@ async fn main() -> SdkResult<()> {
         message_observer: None,
     });
     if let Err(e) = server.start().await {
-        eprintln!("{}", e.rpc_error_message().unwrap_or(&e.to_string()));
+        utils::stderr_line(e.rpc_error_message().unwrap_or(&e.to_string()));
     }
     Ok(())
 }

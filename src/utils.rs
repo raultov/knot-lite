@@ -72,6 +72,14 @@ fn log_filter(default_level: &str, configured: Option<&str>) -> EnvFilter {
         .unwrap_or_else(|| EnvFilter::new(default_level))
 }
 
+/// Write one line to stderr. A stderr nobody reads any more drops it, where
+/// `eprintln!` would panic; the command's answer goes through
+/// [`crate::cli_tools::deliver`].
+pub fn stderr_line(line: impl std::fmt::Display) {
+    use std::io::Write as _;
+    writeln!(std::io::stderr().lock(), "{line}").ok();
+}
+
 /// The `k` highest-scored entries of `scored`: score descending, ties by the
 /// lower key (record position or matrix row), so every ranking is deterministic.
 pub fn top_scored(mut scored: Vec<(usize, f32)>, k: usize) -> Vec<(usize, f32)> {
@@ -137,6 +145,42 @@ mod tests {
         assert!(text.contains("before at trace"), "{text}");
         assert!(text.contains("before at error"), "{text}");
         assert!(!text.contains("after"), "{text}");
+    }
+
+    /// Production code writes to stdout and stderr only through
+    /// `cli_tools::deliver` and `stderr_line` (#50): the printing macros panic
+    /// once the reader has gone away. Tests and the measurement gates may print.
+    #[test]
+    fn no_production_code_uses_a_printing_macro() {
+        const MACROS: [&str; 5] = ["print!(", "println!(", "eprint!(", "eprintln!(", "dbg!("];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        for path in rust_files(&src, &src.join("measure")) {
+            let text = std::fs::read_to_string(&path).expect("read");
+            let production = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
+            offenders.extend(
+                production
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| MACROS.iter().any(|m| line.contains(m)))
+                    .map(|(n, line)| format!("{}:{}: {}", path.display(), n + 1, line.trim())),
+            );
+        }
+        assert!(offenders.is_empty(), "{offenders:#?}");
+    }
+
+    /// Every `.rs` file under `dir`, except under `skip`.
+    fn rust_files(dir: &std::path::Path, skip: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() && path != skip {
+                files.extend(rust_files(&path, skip));
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+        files
     }
 
     #[test]

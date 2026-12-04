@@ -14,7 +14,7 @@ pub use status::{
     run_status_with_extras, run_status_with_runtime,
 };
 
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Write};
 
 use anyhow::Result;
 use serde_json::{Map, Value};
@@ -119,7 +119,7 @@ fn report_started_servers(services: &QueryServices) {
         return;
     }
     for line in services.lsp_runtime().iter().flat_map(started_server_lines) {
-        eprintln!("{line}");
+        crate::utils::stderr_line(line);
     }
 }
 
@@ -138,6 +138,28 @@ fn started_server_lines(snapshot: &PoolSnapshot) -> Vec<String> {
             ))
         })
         .collect()
+}
+
+/// Write a command's outcome and return the process exit code: the answer on
+/// `out`, an error on `err`. A reader that has gone away (broken pipe) ends
+/// the command quietly with its own code, any other failure to write the
+/// answer is reported on `err` and exits 1, and a message `err` cannot take is
+/// dropped: nothing panics (`print!` would).
+pub fn deliver(result: Result<String>, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match result {
+        Ok(answer) => match out.write_all(answer.as_bytes()).and_then(|()| out.flush()) {
+            Ok(()) => 0,
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
+            Err(e) => {
+                writeln!(err, "error: failed to write the output: {e}").ok();
+                1
+            }
+        },
+        Err(e) => {
+            writeln!(err, "error: {e:#}").ok();
+            exit_code_for(&e)
+        }
+    }
 }
 
 /// Map an error to the process exit code (§9.3).
@@ -270,6 +292,111 @@ mod tests {
                 repo_name: Some("demo".to_string()),
             },
             command,
+        }
+    }
+
+    /// A stdout or stderr: one that takes everything, or one whose every
+    /// write (or only its flush) fails with `kind`.
+    enum Sink {
+        Takes(Vec<u8>),
+        FailsWrite(std::io::ErrorKind),
+        FailsFlush(std::io::ErrorKind),
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self {
+                Self::Takes(taken) => taken.extend_from_slice(buf),
+                Self::FailsWrite(kind) => return Err((*kind).into()),
+                Self::FailsFlush(_) => {}
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                Self::FailsFlush(kind) => Err((*kind).into()),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl Sink {
+        fn text(&self) -> String {
+            match self {
+                Self::Takes(taken) => String::from_utf8_lossy(taken).into_owned(),
+                _ => String::new(),
+            }
+        }
+    }
+
+    /// Every way writing the outcome can fail ends with an exit code, never a
+    /// panic (#50): a reader that has gone away is quiet, any other failure of
+    /// the answer exits 1, an error keeps its code whatever becomes of stderr.
+    #[test]
+    fn every_way_writing_the_outcome_fails_ends_without_a_panic() {
+        use std::io::ErrorKind::{BrokenPipe, StorageFull};
+        let answer = || -> Result<String> { Ok("ok\n".into()) };
+        let usage = || -> Result<String> {
+            Err(InvalidArgument {
+                argument: "--max-results".to_owned(),
+                problem: "must be at most 100 (got 1000)".to_owned(),
+            }
+            .into())
+        };
+        let takes = || Sink::Takes(vec![]);
+        let gone = || Sink::FailsWrite(BrokenPipe);
+        let full = || Sink::FailsWrite(StorageFull);
+        let wrote = "error: failed to write the output: ";
+        let invalid = "error: invalid value for --max-results";
+        check("answer written", answer(), (takes(), takes()), (0, ""));
+        check("reader gone", answer(), (gone(), takes()), (0, ""));
+        let at_flush = Sink::FailsFlush(BrokenPipe);
+        check(
+            "reader gone at flush",
+            answer(),
+            (at_flush, takes()),
+            (0, ""),
+        );
+        check("disk full", answer(), (full(), takes()), (1, wrote));
+        check(
+            "disk full, stderr gone",
+            answer(),
+            (full(), gone()),
+            (1, ""),
+        );
+        check(
+            "error",
+            usage(),
+            (takes(), takes()),
+            (CLI_EXIT_USAGE, invalid),
+        );
+        check(
+            "error, stderr gone",
+            usage(),
+            (takes(), gone()),
+            (CLI_EXIT_USAGE, ""),
+        );
+        let other = Err(anyhow::anyhow!("boom"));
+        check(
+            "other error, stderr gone",
+            other,
+            (takes(), gone()),
+            (1, ""),
+        );
+    }
+
+    /// `deliver(result)` with `(stdout, stderr)` exits `code`, writes the
+    /// answer to stdout when it takes it, and writes a message starting with
+    /// `message` (none when empty) to stderr when it takes it.
+    fn check(case: &str, result: Result<String>, sinks: (Sink, Sink), expected: (u8, &str)) {
+        let ((mut out, mut err), (code, message)) = (sinks, expected);
+        let answered = result.as_ref().ok().cloned();
+        assert_eq!(deliver(result, &mut out, &mut err), code, "{case}");
+        assert!(err.text().starts_with(message), "{case}: {}", err.text());
+        assert_eq!(message.is_empty(), err.text().is_empty(), "{case}");
+        if let (Some(answer), Sink::Takes(_)) = (answered, &out) {
+            assert_eq!(out.text(), answer, "{case}");
         }
     }
 
