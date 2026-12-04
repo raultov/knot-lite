@@ -365,10 +365,28 @@ pub fn env_path_from(get: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 }
 
 /// Read a `.env` file into a map. A missing file is not an error; any other
-/// failure yields an empty map (knot's behaviour). The process environment is
-/// never modified (P1-D10).
+/// failure yields an empty map (knot's behaviour). Only a regular file (or a
+/// link to one) is opened: a FIFO would block the open and a directory fails
+/// every read. A line that is not UTF-8 is skipped like a malformed one; any
+/// other read error ends the read. The process environment is never modified
+/// (P1-D10).
 pub fn read_dotenv(path: &Path) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            tracing::warn!(path = %path.display(), "ignoring knot-lite .env: not a regular file");
+            return map;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(path = %path.display(), "no knot-lite .env file");
+            return map;
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "failed to read knot-lite .env file");
+            return map;
+        }
+    }
     let iter = match dotenvy::from_path_iter(path) {
         Ok(iter) => iter,
         Err(e) if e.not_found() => {
@@ -384,6 +402,10 @@ pub fn read_dotenv(path: &Path) -> BTreeMap<String, String> {
         match entry {
             Ok((key, value)) => {
                 map.insert(key, value);
+            }
+            Err(dotenvy::Error::Io(e)) if e.kind() != std::io::ErrorKind::InvalidData => {
+                tracing::warn!(path = %path.display(), error = %e, "failed to read knot-lite .env file");
+                return BTreeMap::new();
             }
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "ignoring malformed .env entry");
@@ -1024,6 +1046,64 @@ mod tests {
             map.get("KNOT_LITE_LSP_JAVA").map(String::as_str),
             Some("jdtls")
         );
+    }
+
+    /// Every kind of path the `.env` can be is read or ignored, and promptly
+    /// (#51: a directory spun for ever, a FIFO blocked the open). A FIFO cannot
+    /// be made without `unsafe` or a child process here: the socket takes the
+    /// same branch (not a regular file), the E2E suite makes a real FIFO.
+    #[test]
+    fn every_kind_of_env_path_is_read_or_ignored_promptly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::write(root.join("plain"), "A=1\n").expect("write");
+        std::fs::write(root.join("latin1"), b"A=1\n\xe9t\xe9=x\nB=2\n").expect("write");
+        std::fs::create_dir(root.join("dir")).expect("mkdir");
+        let pairs = |list: &[(&str, &str)]| -> BTreeMap<String, String> {
+            list.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let mut cases = vec![
+            ("missing", root.join("missing"), pairs(&[])),
+            ("regular file", root.join("plain"), pairs(&[("A", "1")])),
+            (
+                "a line that is not UTF-8",
+                root.join("latin1"),
+                pairs(&[("A", "1"), ("B", "2")]),
+            ),
+            ("directory", root.join("dir"), pairs(&[])),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("plain"), root.join("to-plain")).expect("symlink");
+            symlink(root.join("dir"), root.join("to-dir")).expect("symlink");
+            symlink(root.join("missing"), root.join("dangling")).expect("symlink");
+            // The socket file stays when the listener is dropped.
+            std::os::unix::net::UnixListener::bind(root.join("socket")).expect("bind");
+            cases.extend([
+                (
+                    "link to a regular file",
+                    root.join("to-plain"),
+                    pairs(&[("A", "1")]),
+                ),
+                ("link to a directory", root.join("to-dir"), pairs(&[])),
+                ("dangling link", root.join("dangling"), pairs(&[])),
+                ("socket", root.join("socket"), pairs(&[])),
+            ]);
+        }
+        for (case, path, expected) in cases {
+            assert_eq!(read_promptly(case, path), expected, "{case}");
+        }
+    }
+
+    /// `read_dotenv(path)`, failing the test when it does not return in 10 s.
+    fn read_promptly(case: &str, path: PathBuf) -> BTreeMap<String, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read_dotenv(&path)).ok());
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{case}: read_dotenv did not return"))
     }
 
     #[test]
