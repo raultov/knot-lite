@@ -821,26 +821,13 @@ impl<'c, 'a> Describer<'c, 'a> {
         None
     }
 
-    /// Whether `record`'s own file changed (or was removed) since the index.
-    ///
-    /// [`EditedFiles`] only covers files whose language has a language server,
-    /// and hashes this one whatever its size and mtime; when `edits` is
-    /// enabled, every other indexed file is checked against `file_sha16` on
-    /// demand.
-    fn file_changed(&mut self, record: &LoadedRecord) -> bool {
-        let Some(edits) = self.ctx.edits else {
-            return false;
-        };
-        if lsp_lang_for_label(label_for(Path::new(&record.file))).is_some() {
-            return edits.is_target_changed(&record.file);
-        }
-        let Some(indexed) = self.ctx.index.file_sha16.get(&record.file) else {
-            return false;
-        };
-        !self
-            .files
-            .get(&record.file)
-            .is_ok_and(|source| source.sha16() == indexed.as_str())
+    /// Whether `record`'s own file changed (or was removed) since the index
+    /// ([`crate::query::edits::EditedFiles::is_indexed_file_changed`]; never
+    /// without `edits`).
+    fn file_changed(&self, record: &LoadedRecord) -> bool {
+        self.ctx
+            .edits
+            .is_some_and(|edits| edits.is_indexed_file_changed(&record.file))
     }
 
     /// Re-anchor a stale target in its changed file (P6-D6).

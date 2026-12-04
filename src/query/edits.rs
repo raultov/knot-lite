@@ -32,6 +32,11 @@ pub struct EditedFiles {
     repo_root: PathBuf,
     /// Inventory entries of LSP-language files: `rel -> (sha16, bytes)`.
     universe: HashMap<String, (String, u64)>,
+    /// Inventory hashes of every other indexed file: `rel -> sha16`.
+    others: HashMap<String, String>,
+    /// Answers of [`Self::is_indexed_file_changed`] for `others`, per file
+    /// (they never join the changed set: no server is synced with them).
+    others_exact: Mutex<HashMap<String, bool>>,
     /// Index start time (P6-D3 boundary); `None` for indexes built before
     /// 0.6.0 → every candidate is hashed.
     index_start: Option<SystemTime>,
@@ -59,18 +64,23 @@ pub struct EditStats {
 impl EditedFiles {
     /// Build the lazy detector for the index at `repo_root`.
     pub fn new(index: &LoadedIndex, repo_root: &Path) -> Self {
-        let universe = index
+        let (lsp_files, others): (HashMap<_, _>, HashMap<_, _>) = index
             .file_sha16
             .iter()
-            .filter(|(rel, _)| lsp_lang_for_label(label_for(Path::new(rel))).is_some())
+            .map(|(rel, sha)| (rel.clone(), sha.clone()))
+            .partition(|(rel, _)| lsp_lang_for_label(label_for(Path::new(rel))).is_some());
+        let universe = lsp_files
+            .into_iter()
             .map(|(rel, sha)| {
-                let bytes = index.file_bytes.get(rel).copied().unwrap_or(0);
-                (rel.clone(), (sha.clone(), bytes))
+                let bytes = index.file_bytes.get(&rel).copied().unwrap_or(0);
+                (rel, (sha, bytes))
             })
             .collect();
         Self {
             repo_root: repo_root.to_path_buf(),
             universe,
+            others,
+            others_exact: Mutex::new(HashMap::new()),
             index_start: parse_rfc3339(&index.manifest.started_at),
             changed: OnceLock::new(),
             stats: OnceLock::new(),
@@ -106,6 +116,30 @@ impl EditedFiles {
         let examined = self.examine(&root, rel, inv_sha, None);
         let changed = examined.is_changed();
         exact.insert(rel.to_owned(), examined);
+        changed
+    }
+
+    /// Whether the indexed file `rel` changed or was removed since the index:
+    /// the one rule `find_callers` and `explore_file` apply to the file of a
+    /// target or of an outline, whatever its language. A language-server file
+    /// goes through [`Self::is_target_changed`]; any other is examined the
+    /// same way (removed, not a regular file or a link to a file the index
+    /// would not read is changed; else its hash decides) and stays out of the
+    /// changed set. `false` for a path the index has no hash of.
+    pub fn is_indexed_file_changed(&self, rel: &str) -> bool {
+        if self.universe.contains_key(rel) {
+            return self.is_target_changed(rel);
+        }
+        let Some(inv_sha) = self.others.get(rel) else {
+            return false;
+        };
+        let mut answers = lock(&self.others_exact);
+        if let Some(&changed) = answers.get(rel) {
+            return changed;
+        }
+        let root = CanonicalRoot::new(&self.repo_root);
+        let changed = self.examine(&root, rel, inv_sha, None).is_changed();
+        answers.insert(rel.to_owned(), changed);
         changed
     }
 
@@ -167,9 +201,7 @@ impl EditedFiles {
     }
 
     fn exact_lock(&self) -> MutexGuard<'_, HashMap<String, Examined>> {
-        self.exact
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.exact)
     }
 
     fn compute_changed(&self) -> BTreeSet<String> {
@@ -246,6 +278,13 @@ impl EditedFiles {
         }
         false
     }
+}
+
+/// `mutex`'s guard, also after a panic poisoned it (the maps stay valid).
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Outcome of comparing one indexed file with the inventory.

@@ -383,45 +383,14 @@ fn live_for<'a>(
 }
 
 /// An indexed file: the server's outline when it changed since the index,
-/// else the indexed entities; then live reference counts.
+/// else the indexed entities (with the stale note when it changed); then live
+/// reference counts.
 fn explore_indexed(ctx: &ExploreContext<'_>, file: &str, response: &mut ExploreResponse) {
     if is_stale(ctx, file) {
-        let fresh_file = parse_now(ctx, file);
-        let mapping = fresh_file
-            .as_ref()
-            .map(|f| match_all(ctx.index, file, &f.records));
-        let mut overlays = HashMap::new();
-        if let (Some(fresh), Some(mapping)) = (fresh_file.as_ref(), mapping) {
-            overlays.insert(
-                file,
-                FreshOverlay {
-                    table: &fresh.containers,
-                    records: &fresh.records,
-                    mapping,
-                },
-            );
+        if outline_changed_file(ctx, file, response) {
+            return;
         }
-        let lookup = ContainerLookup::new(&ctx.index.containers, overlays);
-        let live = live_for(ctx, file, Some(&lookup));
-        if live.lang.is_some() {
-            match live.outline() {
-                Ok(symbols) => {
-                    let rows = outline_rows(ctx, file, symbols, fresh_file.as_ref());
-                    describe_outline(ctx, &live, rows, response, fresh_file.as_ref());
-                    response.outline.reason = Some("changed_since_index");
-                    response.edits = ctx.edits.map(|e| super::callers::CallersEdits {
-                        changed_files: e.stats().changed,
-                        reparsed: fresh_file.is_some() as usize,
-                        ms: e.stats().ms,
-                    });
-                    return;
-                }
-                Err(lsp) => {
-                    response.lsp = lsp;
-                    response.notes.push(STALE_NOTE.to_owned());
-                }
-            }
-        }
+        response.notes.push(STALE_NOTE.to_owned());
     }
     let live = live_for(ctx, file, None);
     let positions = describe_file(ctx, file, response);
@@ -430,6 +399,53 @@ fn explore_indexed(ctx: &ExploreContext<'_>, file: &str, response: &mut ExploreR
     }
     let targets = indexed_targets(ctx, file, &positions);
     apply_live_counts(&live, targets, response);
+}
+
+/// Describe a changed `file` from its language server's outline; `false`
+/// (with the server's status) when its language has no server or the server
+/// gives none.
+fn outline_changed_file(
+    ctx: &ExploreContext<'_>,
+    file: &str,
+    response: &mut ExploreResponse,
+) -> bool {
+    if lsp_lang_for_label(label_for(Path::new(file))).is_none() {
+        return false;
+    }
+    let fresh_file = parse_now(ctx, file);
+    let mapping = fresh_file
+        .as_ref()
+        .map(|f| match_all(ctx.index, file, &f.records));
+    let mut overlays = HashMap::new();
+    if let (Some(fresh), Some(mapping)) = (fresh_file.as_ref(), mapping) {
+        overlays.insert(
+            file,
+            FreshOverlay {
+                table: &fresh.containers,
+                records: &fresh.records,
+                mapping,
+            },
+        );
+    }
+    let lookup = ContainerLookup::new(&ctx.index.containers, overlays);
+    let live = live_for(ctx, file, Some(&lookup));
+    match live.outline() {
+        Ok(symbols) => {
+            let rows = outline_rows(ctx, file, symbols, fresh_file.as_ref());
+            describe_outline(ctx, &live, rows, response, fresh_file.as_ref());
+            response.outline.reason = Some("changed_since_index");
+            response.edits = ctx.edits.map(|e| super::callers::CallersEdits {
+                changed_files: e.stats().changed,
+                reparsed: fresh_file.is_some() as usize,
+                ms: e.stats().ms,
+            });
+            true
+        }
+        Err(lsp) => {
+            response.lsp = lsp;
+            false
+        }
+    }
 }
 
 /// A path the index does not know: the server's outline of the file on disk,
@@ -467,21 +483,12 @@ fn parse_now(ctx: &ExploreContext<'_>, rel: &str) -> Option<FreshFile> {
     crate::index::reparse::reparse(ctx.lsp.repo_root, rel, &parse_cfg).ok()
 }
 
-/// Whether `file` differs from the content the index was built from.
+/// Whether `file` changed or was removed since the index
+/// ([`crate::query::edits::EditedFiles::is_indexed_file_changed`]; never
+/// without `edits`).
 fn is_stale(ctx: &ExploreContext<'_>, file: &str) -> bool {
-    if let Some(edits) = ctx.edits
-        && lsp_lang_for_label(label_for(Path::new(file))).is_some()
-    {
-        return edits.is_target_changed(file);
-    }
-    let Some(indexed) = ctx.index.file_sha16.get(file) else {
-        return false;
-    };
-    let mut files = SourceFiles::new(ctx.lsp.repo_root);
-    match files.get(file) {
-        Ok(source) => source.sha16() != indexed.as_str(),
-        Err(_) => std::fs::symlink_metadata(files.abs_path(file)).is_ok(),
-    }
+    ctx.edits
+        .is_some_and(|edits| edits.is_indexed_file_changed(file))
 }
 
 /// The indexed entities that may be counted live: a located column, a shape a
@@ -1031,6 +1038,123 @@ mod tests {
         explore_at(index, Path::new("/repo"), requested, markup)
     }
 
+    /// The ways an indexed file can change since the index.
+    #[derive(Debug, Clone, Copy)]
+    enum Change<'a> {
+        Edited,
+        Removed,
+        Directory,
+        #[cfg(unix)]
+        LinkOutside(&'a Path),
+        #[cfg(unix)]
+        LinkToGitignored,
+    }
+
+    fn apply(change: Change<'_>, root: &Path, rel: &str) {
+        let path = root.join(rel);
+        match change {
+            Change::Edited => {
+                let mut text = std::fs::read_to_string(&path).expect("read");
+                text.push_str("\n\n");
+                std::fs::write(&path, text).expect("edit");
+            }
+            Change::Removed => std::fs::remove_file(&path).expect("rm"),
+            Change::Directory => {
+                std::fs::remove_file(&path).expect("rm");
+                std::fs::create_dir(&path).expect("mkdir");
+            }
+            #[cfg(unix)]
+            Change::LinkOutside(outside) => {
+                std::fs::remove_file(&path).expect("rm");
+                std::os::unix::fs::symlink(outside.join("secret.txt"), &path).expect("link");
+            }
+            #[cfg(unix)]
+            Change::LinkToGitignored => {
+                std::fs::remove_file(&path).expect("rm");
+                std::os::unix::fs::symlink(root.join("ignored.txt"), &path).expect("link");
+            }
+        }
+    }
+
+    /// Every way an indexed file changes, whatever its language, is a change
+    /// to both tools (`is_indexed_file_changed`), and `explore_file` gives its
+    /// indexed outline the stale note (#52, #53): edited, removed, replaced
+    /// by a directory, swapped for a link outside the repository or to a
+    /// gitignored file. An unchanged file has no note.
+    #[test]
+    fn every_changed_indexed_file_gets_the_stale_note() {
+        const FILES: [&str; 4] = [
+            "src/util.rs",
+            "app/util.py",
+            "docs/guide.md",
+            "scripts/run.sh",
+        ];
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(
+            outside.path().join("secret.txt"),
+            "def secret():\n    pass\n",
+        )
+        .expect("write");
+        let mut changes = vec![Change::Edited, Change::Removed, Change::Directory];
+        #[cfg(unix)]
+        changes.extend([
+            Change::LinkOutside(outside.path()),
+            Change::LinkToGitignored,
+        ]);
+        for change in changes {
+            let (tmp, cfg) = fixture();
+            let root = tmp.path();
+            std::fs::create_dir_all(root.join("app")).expect("mkdir");
+            std::fs::write(
+                root.join("app/util.py"),
+                "def helper(x):\n    return x + 1\n\n\ndef other(y):\n    return helper(y) * 2\n",
+            )
+            .expect("write");
+            std::fs::write(root.join(".gitignore"), "ignored.txt\n").expect("write");
+            std::fs::write(root.join("ignored.txt"), "def secret():\n    pass\n").expect("write");
+            if !crate::index::fixture::git_init(root) {
+                eprintln!(
+                    "git unavailable: skipped every_changed_indexed_file_gets_the_stale_note"
+                );
+                return;
+            }
+            run(&cfg);
+            let index = load_index(&IndexLayout::for_repo(root)).expect("load");
+            for rel in FILES {
+                apply(change, root, rel);
+            }
+            let edits = crate::query::edits::EditedFiles::new(&index, root);
+            let settings = crate::config::test_support::config_for(root.to_path_buf()).lsp;
+            let explore = |requested: &str| {
+                explore_response(&ExploreContext {
+                    index: &index,
+                    repo: "demo",
+                    requested,
+                    include_markup: true,
+                    lsp: LspContext {
+                        settings: &settings,
+                        repo_root: root,
+                        pool: None,
+                    },
+                    edits: Some(&edits),
+                })
+            };
+            for rel in FILES {
+                assert!(edits.is_indexed_file_changed(rel), "{change:?} {rel}");
+                let response = explore(rel);
+                assert_eq!(response.resolution, "exact", "{change:?} {rel}");
+                assert_eq!(response.outline.provenance, "index", "{change:?} {rel}");
+                assert!(
+                    response.notes.iter().any(|n| n == STALE_NOTE),
+                    "{change:?} {rel}: {:?}",
+                    response.notes
+                );
+            }
+            assert!(!edits.is_indexed_file_changed("src/lib.rs"), "{change:?}");
+            assert!(explore("src/lib.rs").notes.is_empty(), "{change:?}");
+        }
+    }
+
     fn group(response: &ExploreResponse, family: KindFamily) -> Option<&ExploreGroup> {
         response.groups.iter().find(|g| g.family == family)
     }
@@ -1368,6 +1492,7 @@ mod lsp_tests {
         (tmp, index)
     }
 
+    /// Explore as a tool call does: with the changed files of `root`.
     fn explore_with(
         index: &LoadedIndex,
         root: &Path,
@@ -1375,6 +1500,7 @@ mod lsp_tests {
         pool: Option<&LspPool>,
         requested: &str,
     ) -> ExploreResponse {
+        let edits = crate::query::edits::EditedFiles::new(index, root);
         explore_response(&ExploreContext {
             index,
             repo: "demo",
@@ -1385,7 +1511,7 @@ mod lsp_tests {
                 repo_root: root,
                 pool,
             },
-            edits: None,
+            edits: Some(&edits),
         })
     }
 
@@ -1767,29 +1893,15 @@ mod lsp_tests {
         );
         let starts = servers.starts();
         let pool = servers.pool();
-        let edits = crate::query::edits::EditedFiles::new(&index, tmp.path());
-        for maybe_edits in [None, Some(&edits)] {
-            let response = explore_response(&ExploreContext {
-                index: &index,
-                repo: "demo",
-                requested: "src/lib.rs",
-                include_markup: false,
-                lsp: LspContext {
-                    settings: &settings(),
-                    repo_root: tmp.path(),
-                    pool: Some(&pool),
-                },
-                edits: maybe_edits,
-            });
-            assert_eq!(response.resolution, "exact");
-            assert_eq!(response.outline.provenance, "index");
-            assert!(
-                rows(&response)
-                    .iter()
-                    .all(|e| e.name != "outside_secret_fn")
-            );
-            assert!(response.notes.iter().any(|n| n == STALE_NOTE));
-        }
+        let response = explore_with(&index, tmp.path(), &settings(), Some(&pool), "src/lib.rs");
+        assert_eq!(response.resolution, "exact");
+        assert_eq!(response.outline.provenance, "index");
+        assert!(
+            rows(&response)
+                .iter()
+                .all(|e| e.name != "outside_secret_fn")
+        );
+        assert!(response.notes.iter().any(|n| n == STALE_NOTE));
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -1821,25 +1933,11 @@ mod lsp_tests {
         );
         let starts = servers.starts();
         let pool = servers.pool();
-        let edits = crate::query::edits::EditedFiles::new(&index, tmp.path());
-        for maybe_edits in [None, Some(&edits)] {
-            let response = explore_response(&ExploreContext {
-                index: &index,
-                repo: "demo",
-                requested: "src/lib.rs",
-                include_markup: false,
-                lsp: LspContext {
-                    settings: &settings(),
-                    repo_root: tmp.path(),
-                    pool: Some(&pool),
-                },
-                edits: maybe_edits,
-            });
-            assert_eq!(response.resolution, "exact");
-            assert_eq!(response.outline.provenance, "index");
-            assert!(rows(&response).iter().all(|e| e.name != "secret_token_fn"));
-            assert!(response.notes.iter().any(|n| n == STALE_NOTE));
-        }
+        let response = explore_with(&index, tmp.path(), &settings(), Some(&pool), "src/lib.rs");
+        assert_eq!(response.resolution, "exact");
+        assert_eq!(response.outline.provenance, "index");
+        assert!(rows(&response).iter().all(|e| e.name != "secret_token_fn"));
+        assert!(response.notes.iter().any(|n| n == STALE_NOTE));
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
